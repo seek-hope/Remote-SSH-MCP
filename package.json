@@ -30,5 +30,8 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.4.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2"
   }
 }
