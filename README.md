@@ -72,7 +72,7 @@ MCP 客户端通过 stdio 调用 `cli.js`。`server.js` 注册工具、校验参
 
 ### 本机
 
-- Node.js 20.11 或更高版本
+- Node.js 22、24 或 26
 - OpenSSH 6.8 或更高版本（`ssh -G`；共享 ControlMaster 使用 `ControlPath %C`）
 - 用于交互式认证的图形会话（无图形会话时需配置免交互认证）
 - 本机 `bash`（终端认证命令与 sudo 密码提示脚本使用；macOS 自带的 3.2 即可）

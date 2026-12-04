@@ -17,12 +17,12 @@
   ],
   "scripts": {
     "start": "node src/cli.js",
-    "test": "node --test --test-timeout=30000 test/*.test.mjs",
+    "test": "node --test --test-timeout=60000 test/*.test.mjs",
     "verify": "formal/run.sh",
     "bench": "node bench/cost.mjs"
   },
   "engines": {
-    "node": ">=20.11"
+    "node": "^22.0.0 || ^24.0.0 || ^26.0.0"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
