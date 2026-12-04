@@ -112,4 +112,5 @@ npm run verify
 - `Sudo.tla` 验证的是设计层面的信息流契约（含缓存的有界生命周期），不是 bash、sudo、socket、stdin 管道拓扑、ppid 票据键、drain、固定包装标记与缓存解析身份的证明；实现侧由 `test/sudo.test.mjs` 与 `test/sudocache.test.mjs` 补充。模型不表示 `TTL=0` 的关闭模式、单次调用的临时副本，以及认证探测与命令执行分属两次 SSH 调用的流程。
 - `Lock.tla` 的 `GateExclusion` 对应理想化的闸门接管。实现中 `enterGate` 的“判断存活 → rename 移走”是两次独立的异步操作，不是原子的：另一个恢复者可能在这两步之间发布新闸门并被移走。互斥仍由锁发布后等待存活闸门并重新确认 owner token 保证（`acquireStoreLock`），但模型没有表示这个具体交错。owner 记录只含 `{token, pid, at}`，重启后 PID 复用可能让一个陈旧锁看起来仍被持有；这是有意的保守规则（活 PID 不按年龄抢占），需要人工清理。
 - 未建模一次 SSH 调用内部的进程/文件描述符拓扑；sudo 密码在远端 stdin 管道中的残留是否可被命令读回由 `test/sudo.test.mjs` 的本地真实包装脚本回归覆盖。
+- 未建模测试夹具（fake ssh/sudo/terminal）的进程级环境变量、随机临时路径与命令行匹配逻辑；这类 fixture 缺陷由 fixture 隔离、确定性回归测试与压力运行覆盖，不属于产品协议模型。
 - 模型与代码的对应关系由人工维护，修改协议时需同步模型。
