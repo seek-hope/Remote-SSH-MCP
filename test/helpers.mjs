@@ -5,12 +5,44 @@
  */
 import { mkdtemp, writeFile, chmod, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 
 export function remoteCommand(argv) {
   const outer = argv.at(-1) || ''
   const encoded = outer.match(/printf %s ([A-Za-z0-9+/=]+) \| base64 -d/)
   return encoded ? Buffer.from(encoded[1], 'base64').toString('utf8') : outer
+}
+
+/**
+ * Test fixtures share process-global PATH and FAKE_* variables. Each install
+ * must start from a clean slate and restore exactly what it replaced, so a
+ * leaked flag (or a concurrently installed fixture) cannot change another
+ * test's fake binaries. PATH is edited by removing this fixture's own entry
+ * instead of restoring a whole snapshot, which keeps nested installs safe.
+ */
+function takeFakeEnv(prefix) {
+  const previous = {}
+  for (const key of Object.keys(process.env)) {
+    if (!key.startsWith(prefix)) continue
+    previous[key] = process.env[key]
+    delete process.env[key]
+  }
+  return previous
+}
+
+function restoreFakeEnv(prefix, previous) {
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith(prefix)) delete process.env[key]
+  }
+  Object.assign(process.env, previous)
+}
+
+function removePathEntry(dir) {
+  const current = process.env.PATH ?? ''
+  const entries = current.split(delimiter)
+  const index = entries.indexOf(dir)
+  if (index !== -1) entries.splice(index, 1)
+  process.env.PATH = entries.join(delimiter)
 }
 
 const FAKE_SSH = `#!/usr/bin/env node
@@ -78,10 +110,12 @@ if (expect !== undefined && wrapped.includes('sudo -S')) {
   try { data = fs.readFileSync(0, 'utf8') } catch {}
   if (data.trim() !== expect) { fs.writeSync(2, 'fake ssh: unexpected stdin'); process.exit(7) }
 }
-// Selective failure: invocations whose argv contains FAKE_SSH_FAIL_MATCH exit
-// with FAKE_SSH_FAIL_EXIT and optional FAKE_SSH_FAIL_STDERR (others proceed).
+// Selective failure: an exact option (for example -O) or a substring of the
+// wrapped remote command exits with FAKE_SSH_FAIL_EXIT. Do not search the
+// joined argv: a random temp path or hostname containing the same characters
+// must not turn an unrelated invocation into a failure.
 const failMatch = process.env.FAKE_SSH_FAIL_MATCH
-if (failMatch && (argv.join('\\n') + '\\n' + wrapped).includes(failMatch)) {
+if (failMatch && (argv.includes(failMatch) || wrapped.includes(failMatch))) {
   if (process.env.FAKE_SSH_FAIL_STDERR) fs.writeSync(2, process.env.FAKE_SSH_FAIL_STDERR)
   process.exit(Number(process.env.FAKE_SSH_FAIL_EXIT || '1'))
 }
@@ -139,14 +173,18 @@ process.exit(Number(process.env.FAKE_SSH_EXIT || '0'))
 `
 
 export async function installFakeSsh() {
+  const previousPath = process.env.PATH
+  const previousFake = takeFakeEnv('FAKE_SSH_')
   const dir = await mkdtemp(join(tmpdir(), 'dsh-remote-test-ssh-'))
   const bin = join(dir, 'ssh')
   await writeFile(bin, FAKE_SSH)
   await chmod(bin, 0o755)
   const log = join(dir, 'argv.log')
-  const previousPath = process.env.PATH
   process.env.FAKE_SSH_LOG = log
-  process.env.PATH = `${dir}:${process.env.PATH}`
+  // Never fall back to a shared global path: parallel test files must not
+  // contend on the same lock/socket name.
+  process.env.FAKE_SSH_CONTROL_PATH = join(dir, 'cp')
+  process.env.PATH = `${dir}${delimiter}${previousPath ?? ''}`
   return {
     dir,
     log,
@@ -159,8 +197,9 @@ export async function installFakeSsh() {
       }
     },
     async cleanup() {
-      delete process.env.FAKE_SSH_LOG
-      process.env.PATH = previousPath
+      restoreFakeEnv('FAKE_SSH_', previousFake)
+      removePathEntry(dir)
+      if (!process.env.PATH) process.env.PATH = previousPath ?? ''
       await rm(dir, { recursive: true, force: true })
     },
   }
@@ -382,7 +421,7 @@ export async function installFakeSudo({
     FAKE_SUDO_DENY_WRAPPER: process.env.FAKE_SUDO_DENY_WRAPPER,
     FAKE_SUDO_PRE_STDERR: process.env.FAKE_SUDO_PRE_STDERR,
   }
-  process.env.PATH = `${fakeDir}:${process.env.PATH}`
+  process.env.PATH = `${fakeDir}${delimiter}${process.env.PATH ?? ''}`
   process.env.FAKE_SUDO_LOG = log
   process.env.FAKE_SUDO_STATE = state
   process.env.FAKE_SUDO_PASSWORD = password
@@ -408,9 +447,12 @@ export async function installFakeSudo({
     },
     async cleanup() {
       for (const [name, value] of Object.entries(previous)) {
+        if (name === 'PATH') continue
         if (value === undefined) delete process.env[name]
         else process.env[name] = value
       }
+      removePathEntry(fakeDir)
+      if (!process.env.PATH) process.env.PATH = previous.PATH ?? ''
       if (ownsDir) await rm(fakeDir, { recursive: true, force: true })
     },
   }

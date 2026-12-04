@@ -295,3 +295,42 @@ test('a truncated controlpath answer is not used to warm a master', async () => 
     await fake.cleanup()
   }
 })
+
+test('a selective -O failure does not match a path that merely contains -O', async () => {
+  const fake = await installFakeSsh()
+  const before = {
+    control: process.env.REMOTE_SSH_CONTROL_DIR,
+    mode: process.env.FAKE_SSH_G_MODE,
+    path: process.env.FAKE_SSH_CONTROL_PATH,
+    match: process.env.FAKE_SSH_FAIL_MATCH,
+    exit: process.env.FAKE_SSH_FAIL_EXIT,
+  }
+  process.env.REMOTE_SSH_CONTROL_DIR = join(fake.dir, 'control')
+  process.env.FAKE_SSH_G_MODE = 'controlpath-ok'
+  // A random mkdtemp name can contain this sequence too; argv matching must
+  // compare whole options, not arbitrary substrings of paths.
+  process.env.FAKE_SSH_CONTROL_PATH = join(fake.dir, 'control-path-with-O')
+  process.env.FAKE_SSH_FAIL_MATCH = '-O'
+  process.env.FAKE_SSH_FAIL_EXIT = '1'
+  try {
+    const result = await ensureControlMaster(
+      { ssh: 'h', name: 'h', port: undefined, controlPersist: 43200 },
+      { interactive: false },
+    )
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(result.mode, 'started')
+  } finally {
+    for (const [key, value] of Object.entries(before)) {
+      const name = {
+        control: 'REMOTE_SSH_CONTROL_DIR',
+        mode: 'FAKE_SSH_G_MODE',
+        path: 'FAKE_SSH_CONTROL_PATH',
+        match: 'FAKE_SSH_FAIL_MATCH',
+        exit: 'FAKE_SSH_FAIL_EXIT',
+      }[key]
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    await fake.cleanup()
+  }
+})
