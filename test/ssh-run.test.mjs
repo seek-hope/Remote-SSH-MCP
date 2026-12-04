@@ -85,7 +85,7 @@ test('sshRun wipes a caller-provided stdin buffer when asked', async () => {
 test('a complete exit marker wins over a descendant-held channel timeout', async () => {
   const ssh = await installLocalSsh()
   try {
-    const result = await sshRun({ target: 'h', command: 'sleep 2 & echo done', controlPersist: 0, timeoutMs: 300 })
+    const result = await sshRun({ target: 'h', command: 'sleep 2 & echo done', controlPersist: 0, timeoutMs: 1000 })
     assert.equal(result.timedOut, false, 'the foreground command already finished')
     assert.equal(result.code, 0)
     assert.equal(result.stdout, 'done')

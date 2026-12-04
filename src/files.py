@@ -9,6 +9,8 @@ import tempfile
 
 MAX_EDIT_BYTES = 4 * 1024 * 1024
 MAX_READ_BYTES = 1024 * 1024
+DEFAULT_READ_BYTES = 128 * 1024
+DEFAULT_READ_LINES = 500
 MAX_READ_LINES = 2000
 # Files up to this size also report an exact total line count. Larger files
 # only return the requested window, so paging does not rescan the whole file.
@@ -52,6 +54,8 @@ def atomic_write(path, source, size, digest=None, expected=None):
         except FileExistsError:
             if not os.path.isdir(directory):
                 raise ValueError('%s is not a directory' % directory)
+            # Another creator won the race: this directory is not ours, so its
+            # permissions and other metadata must remain untouched.
             continue
         os.chmod(directory, 0o700)
     try:
@@ -60,7 +64,16 @@ def atomic_write(path, source, size, digest=None, expected=None):
         existing = None
     if existing is not None and not stat.S_ISREG(existing.st_mode):
         raise ValueError('refusing to replace a non-regular file')
+    if existing is not None and existing.st_nlink > 1:
+        raise ValueError('refusing to atomically replace a hard-linked file; use an in-place tool through bash')
     existing_mode = stat.S_IMODE(existing.st_mode) if existing is not None else None
+    xattrs = []
+    if existing is not None:
+        try:
+            for name in os.listxattr(path):
+                xattrs.append((name, os.getxattr(path, name)))
+        except OSError as error:
+            raise ValueError('cannot inspect existing file metadata: %s' % error) from None
     fd, tmp = tempfile.mkstemp(prefix='.remote-ssh-tmp-', dir=parent)
     try:
         with os.fdopen(fd, 'wb') as output:
@@ -82,7 +95,26 @@ def atomic_write(path, source, size, digest=None, expected=None):
             if received != size or (digest is not None and checksum.hexdigest() != digest):
                 raise ValueError('upload integrity check failed: byte count or SHA-256 differs')
             if existing_mode is not None:
+                if (existing.st_uid, existing.st_gid) != (os.geteuid(), os.getegid()):
+                    try:
+                        os.fchown(output.fileno(), existing.st_uid, existing.st_gid)
+                    except OSError as error:
+                        raise ValueError('cannot preserve file owner/group: %s' % error) from None
                 os.fchmod(output.fileno(), existing_mode)
+                for name, value in xattrs:
+                    # A same-directory temporary file often inherits the same
+                    # SELinux/default label; only copy when the value differs,
+                    # so editing remains usable where labels are not settable.
+                    try:
+                        current = os.getxattr(output.fileno(), name)
+                    except OSError:
+                        current = None
+                    if current == value:
+                        continue
+                    try:
+                        os.setxattr(output.fileno(), name, value)
+                    except OSError as error:
+                        raise ValueError('cannot preserve file metadata %s: %s' % (name, error)) from None
         # Check after writing and closing the temporary file, immediately
         # before replacing. Non-cooperating writers can still race this check.
         if expected is not None:
@@ -120,9 +152,9 @@ def open_regular(path):
         raise
 
 
-def read_window(path, offset, limit):
-    if offset < 1 or not 1 <= limit <= MAX_READ_LINES:
-        raise ValueError('invalid read offset or limit')
+def read_window(path, offset, limit, max_bytes=DEFAULT_READ_BYTES):
+    if offset < 1 or not 1 <= limit <= MAX_READ_LINES or not 1 <= max_bytes <= MAX_READ_BYTES:
+        raise ValueError('invalid read offset, limit or byte budget')
     source, info = open_regular(path)
     eager_total = info.st_size <= TOTAL_LINES_SCAN_BYTES
     body, pending = bytearray(), bytearray()
@@ -154,9 +186,9 @@ def read_window(path, offset, limit):
                 complete = index < len(parts) - 1
                 if offset <= line < offset + limit:
                     fragment = part + (b'\n' if complete else b'')
-                    if len(body) + len(pending) + len(fragment) > MAX_READ_BYTES:
+                    if len(body) + len(pending) + len(fragment) > max_bytes:
                         if returned == 0:
-                            raise ValueError('line %d exceeds the %d-byte read limit; use bash to inspect it' % (line, MAX_READ_BYTES))
+                            raise ValueError('line %d exceeds the %d-byte read limit; use bash to inspect it or increase max_bytes' % (line, max_bytes))
                         pending.clear()
                         byte_limited = True
                         break
@@ -222,7 +254,7 @@ def edit_file(path, request):
 def main():
     action, path = sys.argv[1:3]
     if action == 'read':
-        return read_window(path, int(sys.argv[3]), int(sys.argv[4]))
+        return read_window(path, int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
     if action == 'write':
         size = int(sys.argv[3])
         if size < 0:

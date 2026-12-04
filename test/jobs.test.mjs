@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, readFile, rm, writeFile, mkdir, stat } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile, mkdir, stat, utimes } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -80,7 +80,32 @@ async function fixture(run) {
   }
 }
 
-test('job_kill escalates for a same-group TERM-resistant descendant after its shell exits', linux, async () => fixture(async ({ invoke, start }) => {
+test('an unknown job id reports a clear error for output and kill', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-missing-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
+  try {
+    for (const action of ['output', 'kill']) {
+      const proc = exec('python3', [script], { env, timeout: 10000 })
+      proc.child.stdin.end(JSON.stringify({ job_id: randomUUID(), action }))
+      await assert.rejects(proc, /No job found with this ID on this remote host/)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a job without stdin reads /dev/null', linux, async () => fixture(async ({ invoke, dir }) => {
+  assert.equal((await invoke({ action: 'start', workdir: dir, command: 'readlink /proc/self/fd/0' })).status, 'started')
+  let out
+  await until(async () => {
+    out = await invoke({ action: 'output', limit: 65536 })
+    return out.status !== 'running'
+  })
+  assert.equal(out.status, 'completed')
+  assert.equal(out.output.trim(), '/dev/null')
+}))
+
+test('bash kill escalates for a same-group TERM-resistant descendant after its shell exits', linux, async () => fixture(async ({ invoke, start }) => {
   const { worker, child } = await start()
   const result = await invoke({ action: 'kill' })
   assert.equal(result.status, 'killed')
@@ -111,7 +136,7 @@ test('a worker killed after its child starts leaves a lost job and refuses clean
 
 test('a worker killed after a kill request is lost and cannot be cleaned up', linux, async () => fixture(async ({ invoke, start, job_id, env }) => {
   const { worker, child } = await start()
-  // job_kill writes this marker before signalling; the worker then dies
+  // A bash kill writes this marker before signalling; the worker then dies
   // without proving its members stopped.
   await writeFile(join(env.REMOTE_SSH_JOB_DIR, job_id, 'killed'), '')
   process.kill(worker.pid, 'SIGKILL')
@@ -123,7 +148,7 @@ test('a worker killed after a kill request is lost and cannot be cleaned up', li
   assert.equal(await alive(child), true, 'the surviving child is not silently forgotten')
 }))
 
-test('TERM/KILL escalation survives losing the job_kill request process', linux, async () => fixture(async ({ job_id, env, start, term }) => {
+test('TERM/KILL escalation survives losing the bash kill request process', linux, async () => fixture(async ({ job_id, env, start, term }) => {
   const { worker, child } = await start()
   const request = spawn('python3', [script], { env, stdio: ['pipe', 'ignore', 'ignore'] })
   const closed = new Promise(resolve => request.once('close', resolve))
@@ -240,7 +265,7 @@ test('a v2 job with an exit file stays completed and cleanable', linux, async ()
   }
 })
 
-test('job_output requires a limit that can advance over a multi-byte character', linux, async () => {
+test('bash output requires a limit that can advance over a multi-byte character', linux, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-job-limit-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
   const job_id = randomUUID()
@@ -283,7 +308,7 @@ test('an uppercase UUID addresses the same job', linux, async () => fixture(asyn
   assert.match(out.output, /ok/)
 }))
 
-test('job_output keeps a partial trailing character pending for a lost job', linux, async () => {
+test('bash output keeps a partial trailing character pending for a lost job', linux, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-job-partial-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
   const job_id = randomUUID()
@@ -333,7 +358,7 @@ test('a v3 job with an exit file but no done marker is lost and refuses cleanup'
 })
 
 test('a set -m descendant in the same session keeps the job running and is killed', linux, async () => fixture(async ({ invoke, job_id, dir }) => {
-  assert.equal((await invoke({ action: 'start', job_id, workdir: dir, command: 'set -m; sleep 10 &' })).status, 'started')
+  assert.equal((await invoke({ action: 'start', job_id, workdir: dir, command: 'set -m; sleep 60 &' })).status, 'started')
   let status
   for (let i = 0; i < 50; i++) {
     const out = await invoke({ action: 'output', job_id, limit: 8 })
@@ -344,6 +369,7 @@ test('a set -m descendant in the same session keeps the job running and is kille
   assert.equal(status, 'running')
   assert.equal((await invoke({ action: 'kill', job_id })).status, 'killed')
   await until(async () => (await invoke({ action: 'output', job_id, limit: 8 })).status === 'killed')
+  await invoke({ action: 'output', job_id, cleanup: true })
 }))
 
 test('an undecodable /proc comm does not break job bookkeeping', linux, async () => {
@@ -479,6 +505,168 @@ test('the background tool does not leak PYTHONUTF8 into the command', { skip: pr
     if (previousJobs === undefined) delete process.env.REMOTE_SSH_JOB_DIR
     else process.env.REMOTE_SSH_JOB_DIR = previousJobs
     await ssh.cleanup()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('output at the limit completes; one extra byte stops the producer without growing the log', linux, async () => {
+  for (const [body, expected] of [['exact', 'completed'], ['overflow', 'killed']]) {
+    const dir = await mkdtemp(join(tmpdir(), 'remote-job-quota-'))
+    const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs'), REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES: '65536' }
+    const job_id = randomUUID()
+    const call = async (action, extra = {}) => {
+      const proc = exec('python3', [script], { env, timeout: 15000 })
+      proc.child.stdin.end(JSON.stringify({ action, job_id, ...extra }))
+      return JSON.parse((await proc).stdout)
+    }
+    try {
+      const command = body === 'exact'
+        ? 'head -c 65536 /dev/zero | tr "\\0" A'
+        : 'trap "" TERM; head -c 65537 /dev/zero | tr "\\0" A; sleep 30'
+      await call('start', { command, workdir: dir })
+      let result
+      for (let i = 0; i < 100; i++) {
+        result = await call('output', { limit: 65536 })
+        if (result.status !== 'running') break
+        await delay(50)
+      }
+      assert.equal(result.status, expected)
+      assert.equal((await stat(join(env.REMOTE_SSH_JOB_DIR, job_id, 'out'))).size, 65536)
+      assert.equal(result.output.length, 65536)
+      assert.equal(result.has_more, false)
+      if (body === 'overflow') assert.equal(result.stop_reason, 'output_limit_exceeded')
+      await until(async () => {
+        const latest = await call('output', { limit: 4, offset: 65536 })
+        return latest.status !== 'running' && latest.status !== 'lost'
+      })
+      assert.equal((await call('output', { offset: 65536, cleanup: true })).cleaned_up, true)
+    } finally {
+      await call('kill').catch(() => {})
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('total output reservations reject concurrent over-budget starts and release on cleanup', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-total-quota-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs'), REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES: '65536', REMOTE_SSH_JOB_TOTAL_OUTPUT_LIMIT_BYTES: '65536' }
+  const job_id = randomUUID()
+  const call = async (id, action, extra = {}, reject = false) => {
+    const proc = exec('python3', [script], { env, timeout: 15000, reject })
+    proc.child.stdin.end(JSON.stringify({ action, job_id: id, ...extra }))
+    const result = await proc
+    return result.stdout ? JSON.parse(result.stdout) : result
+  }
+  try {
+    await call(job_id, 'start', { command: 'sleep 30', workdir: dir })
+    await assert.rejects(call(randomUUID(), 'start', { command: 'true', workdir: dir }, true), /budget exhausted/)
+    assert.equal((await call(job_id, 'kill')).status, 'killed')
+    await call(job_id, 'output', { cleanup: true })
+    const next = randomUUID()
+    await call(next, 'start', { command: 'true', workdir: dir })
+    for (let i = 0; i < 100; i++) {
+      const result = await call(next, 'output')
+      if (result.status !== 'running') break
+      await delay(25)
+    }
+    await call(next, 'output', { cleanup: true })
+  } finally {
+    await call(job_id, 'kill', {}, true).catch(() => {})
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('large stdin does not block startup when the command never reads it', linux, async () => fixture(async ({ invoke, job_id, dir }) => {
+  const started = Date.now()
+  const result = await invoke({
+    action: 'start', job_id, workdir: dir,
+    command: 'sleep 30',
+    stdin: 'x'.repeat(1024 * 1024),
+  })
+  assert.equal(result.status, 'started')
+  assert.ok(Date.now() - started < 3000, 'startup waited for a pipe consumer that does not exist')
+  assert.equal((await invoke({ action: 'kill', job_id })).status, 'killed')
+}))
+
+test('age retention removes only old finished jobs', linux, async () => fixture(async ({ dir, env, invoke }) => {
+  const root = env.REMOTE_SSH_JOB_DIR
+  const now = Date.now()
+  const oldAt = new Date(now - 31 * 86400 * 1000)
+  const statRaw = await readFile('/proc/self/stat', 'utf8')
+  const stamp = statRaw.slice(statRaw.lastIndexOf(')') + 2).split(' ')[19]
+  const make = async (id, state, { done = false, exit = false } = {}) => {
+    const job = join(root, id)
+    await mkdir(job, { recursive: true })
+    await writeFile(join(job, 'state.json'), JSON.stringify(state))
+    await writeFile(join(job, 'out'), 'old output')
+    if (done) await writeFile(join(job, 'done'), '')
+    if (exit) await writeFile(join(job, 'exit'), '0')
+    const marker = done ? join(job, 'done') : join(job, 'exit')
+    if (done || exit) await utimes(marker, oldAt, oldAt)
+    return job
+  }
+  const finished = await make(randomUUID(), { pid: 999999, stamp: '0', version: 4 }, { done: true, exit: true })
+  const running = await make(randomUUID(), { pid: process.pid, stamp, version: 3 })
+  const lost = await make(randomUUID(), { pid: 999999, stamp: '0', version: 4 })
+  const result = await invoke({ action: 'start', command: 'true', workdir: dir })
+  assert.equal(result.reclaimed_jobs, 1)
+  assert.equal(result.reclaimed_bytes, Buffer.byteLength('old output'))
+  await assert.rejects(stat(finished), { code: 'ENOENT' })
+  assert.equal((await stat(running)).isDirectory(), true, 'a live job is never reaped')
+  assert.equal((await stat(lost)).isDirectory(), true, 'a lost job requires inspection and is never auto-reaped')
+}))
+
+test('REMOTE_SSH_JOB_RETENTION_DAYS=0 disables age reaping', linux, async () => fixture(async ({ dir, env, invoke }) => {
+  const job = join(env.REMOTE_SSH_JOB_DIR, randomUUID())
+  await mkdir(job, { recursive: true })
+  await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
+  await writeFile(join(job, 'out'), 'retained')
+  await writeFile(join(job, 'exit'), '0')
+  await writeFile(join(job, 'done'), '')
+  const oldAt = new Date(Date.now() - 31 * 86400 * 1000)
+  await utimes(join(job, 'done'), oldAt, oldAt)
+  env.REMOTE_SSH_JOB_RETENTION_DAYS = '0'
+  const result = await invoke({ action: 'start', command: 'true', workdir: dir })
+  assert.equal(result.reclaimed_jobs, undefined)
+  assert.equal((await stat(job)).isDirectory(), true)
+}))
+
+test('foreground waiting returns once a complete result page is available', linux, async () => fixture(async ({ invoke, job_id, dir }) => {
+  const started = Date.now()
+  const result = await invoke({
+    action: 'start', job_id, workdir: dir,
+    command: 'head -c 8192 /dev/zero | tr "\\0" A; sleep 30',
+    wait_ms: 5000, result_limit: 4096,
+  })
+  assert.ok(Date.now() - started < 3000, 'did not wait for the full foreground budget')
+  assert.equal(result.status, 'running')
+  assert.equal(result.output.length, 4096)
+  const killed = await invoke({ action: 'kill', job_id })
+  assert.equal(killed.status, 'killed')
+  assert.equal(killed.output.length, 4, 'kill must not return an unrequested 16 KiB log page')
+  assert.equal(killed.has_more, true)
+}))
+
+test('foreground waiting returns after its budget but retains a killable job and stdin', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-wait-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
+  const job_id = randomUUID()
+  const call = async (action, extra = {}) => {
+    const proc = exec('python3', [script], { env, timeout: 15000 })
+    proc.child.stdin.end(JSON.stringify({ action, job_id, ...extra }))
+    return JSON.parse((await proc).stdout)
+  }
+  try {
+    const before = Date.now()
+    await call('start', { command: 'cat; sleep 30', stdin: 'payload', wait_ms: 50, workdir: dir })
+    assert.ok(Date.now() - before < 5000)
+    const out = await call('output')
+    assert.equal(out.status, 'running')
+    const logged = await until(async () => (await call('output')).output === 'payload')
+    assert.equal((await call('kill')).status, 'killed')
+    await call('output', { cleanup: true })
+  } finally {
+    await call('kill').catch(() => {})
     await rm(dir, { recursive: true, force: true })
   }
 })

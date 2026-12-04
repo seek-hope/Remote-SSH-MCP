@@ -7,6 +7,9 @@ import { checkArgs, defTextTool } from '../toolkit.js'
 
 const FILE_SCRIPT = readFileSync(new URL('../files.py', import.meta.url), 'utf8')
 const MAX_READ_LINES = 2000
+const DEFAULT_READ_LINES = 500
+const DEFAULT_READ_BYTES = 128 * 1024
+const MAX_READ_BYTES = 1024 * 1024
 // The MCP stdio transport caps one message at 10 MiB; leave room for the
 // JSON-RPC envelope and escape expansion.
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024
@@ -18,7 +21,12 @@ async function remoteFile(target, action, path, args, stdin, signal) {
     target: target.ssh, port: target.port, controlPersist: target.controlPersist,
     command: `python3 -I -X utf8 -c ${shq(FILE_SCRIPT)} ${[action, path, ...args].map(shq).join(' ')}`,
     stdin, signal,
-  }).catch(error => { throw new Error(`${action}: ${path}: ${error.message}`) })
+  }).catch(error => {
+    const uncertain = action === 'write' || action === 'edit'
+      ? ' The remote commit outcome may be unknown; re-read the file before retrying.'
+      : ''
+    throw new Error(`${action}: ${path}:${uncertain} ${error.message}`)
+  })
   try {
     return JSON.parse(output.toString('utf8'))
   } catch {
@@ -54,31 +62,34 @@ function renderNumbered(path, result, offset) {
       : total === null
         ? `(Showing lines ${offset}-${end}. Use offset=${next} to continue.)`
         : `(Showing lines ${offset}-${end} of ${total}. Use offset=${next} to continue.)`
-  const note = capped ? '\n[truncated at the 1 MiB read limit; only complete lines are shown]' : ''
+  const note = capped ? '\n[byte limit reached; only complete lines are shown]' : ''
   return `<path>${path}</path>\n<content>\n${numbered}\n</content>\n${footer}${note}`
 }
 
 export function makeReadTool(target, cwd = target.root) {
   return defTextTool({
     name: 'read',
-    description: 'Read a UTF-8 text file with accurate line numbers. Returns at most 2000 complete lines and 1 MiB, with a continuation offset when capped. A single line exceeding 1 MiB is rejected when it is the first line of the window; otherwise the window stops before it. Files larger than 8 MiB return the requested window and an exact total only when the scan reaches EOF. REMOTE: the path lives on the selected Linux host.',
+    description: 'Read a UTF-8 text file with accurate line numbers. Default 500 lines/128 KiB; up to 2000 lines/1 MiB. Follow next_offset for continuation. Relative paths use the target root; binary files are rejected.',
     parameters: {
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Path to read on the selected remote host. A relative path resolves against the target root.' },
         offset: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: '1-based first line to return. Defaults to 1.' },
-        limit: { type: 'integer', minimum: 1, maximum: MAX_READ_LINES, description: 'Maximum number of lines to return. Defaults to and is capped at 2000.' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_READ_LINES, description: 'Maximum lines to return; default 500.' },
+        max_bytes: { type: 'integer', minimum: 1, maximum: MAX_READ_BYTES, description: 'Maximum UTF-8 bytes; default 131072, maximum 1048576.' },
       },
       required: ['file_path'],
     },
     async execute(args, exec) {
-      const a = checkArgs('read', args, { file_path: 'string', offset: '?integer', limit: '?integer' })
+      const a = checkArgs('read', args, { file_path: 'string', offset: '?integer', limit: '?integer', max_bytes: '?integer' })
       const offset = a.offset ?? 1
-      const limit = a.limit ?? MAX_READ_LINES
+      const limit = a.limit ?? DEFAULT_READ_LINES
+      const maxBytes = a.max_bytes ?? DEFAULT_READ_BYTES
       if (!Number.isSafeInteger(offset) || offset < 1) throw new Error('read: offset must be a positive safe integer')
       if (limit < 1 || limit > MAX_READ_LINES) throw new Error(`read: limit must be between 1 and ${MAX_READ_LINES}`)
+      if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_READ_BYTES) throw new Error(`read: max_bytes must be between 1 and ${MAX_READ_BYTES}`)
       const path = resolveRemote(a.file_path, cwd)
-      return renderNumbered(path, await remoteFile(target, 'read', path, [offset, limit], undefined, exec.signal), offset)
+      return renderNumbered(path, await remoteFile(target, 'read', path, [offset, limit, maxBytes], undefined, exec.signal), offset)
     },
   })
 }
@@ -86,7 +97,7 @@ export function makeReadTool(target, cwd = target.root) {
 export function makeWriteTool(target, cwd = target.root) {
   return defTextTool({
     name: 'write',
-    description: 'Create or fully replace a UTF-8 text file. Upload byte count and SHA-256 are verified before atomic replacement; new files use mode 0600 and existing permission bits are preserved. A symlink target is written through and the link is preserved; a non-regular target is refused. Content is capped at 8 MiB of JSON-encoded request. REMOTE: parent directories are created on the selected Linux host.',
+    description: 'Create or fully replace a UTF-8 text file on the selected remote host. Parent directories are created; the upload is verified by size and SHA-256 and replaced atomically. New files use mode 0600; existing permission bits are preserved. Content is capped at 8 MiB of JSON-encoded request; use bash for larger files. Symlinks are written through.',
     parameters: {
       type: 'object',
       properties: {
@@ -116,12 +127,12 @@ export function makeWriteTool(target, cwd = target.root) {
 export function makeEditTool(target, cwd = target.root) {
   return defTextTool({
     name: 'edit',
-    description: 'Replace literal text in an existing remote UTF-8 file. Read the file first. Matching, replacement and atomic write run in one SSH call; only edit parameters are uploaded. The file and result are capped at 4 MiB, and old_string plus new_string must fit in an 8 MiB JSON request. Symlinks are followed. An inode/mtime/ctime/size check detects some concurrent changes but is not a lock; on conflict, re-read and reconcile.',
+    description: 'Replace literal text in an existing remote UTF-8 file. Read the file first. old_string must match exactly; unless replace_all is true it must appear once. Matching, replacement, and atomic write run in one remote call; files are capped at 4 MiB. A concurrent-change check rejects stale edits—on conflict, re-read and retry.',
     parameters: {
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Path to edit on the selected remote host. A relative path resolves against the target root.' },
-        old_string: { type: 'string', description: 'Literal text to replace. Must match exactly.' },
+        old_string: { type: 'string', description: 'Literal text to replace. Must match exactly; do not include the line-number prefix from read output.' },
         new_string: { type: 'string', description: 'Literal replacement text. Use an empty string to delete the match.' },
         replace_all: { type: 'boolean', description: 'Replace all matches. Defaults to false; when false, old_string must appear exactly once.' },
       },

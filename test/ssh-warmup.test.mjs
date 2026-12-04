@@ -71,6 +71,11 @@ for (const interactive of [false, true]) test(`caller cancellation preserves sha
       // The later caller arrives AFTER the first caller has detached.
       b = ensureControlMaster(target, { interactive })
       await waitForCalls(log, calls => calls.filter(argv => argv.includes('-O')).length === 3)
+      // B has completed its outer check; give it a scheduling turn to join the
+      // blocked shared warm-up before releasing that warm-up. Otherwise a slow
+      // test host can let the shared entry finish and remove itself first, and
+      // the assertion would test interleaving rather than shared cancellation.
+      await new Promise(resolve => setTimeout(resolve, 100))
     } finally {
       await writeFile(`${log}.release`, '')
       await Promise.all([a, b])

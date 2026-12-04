@@ -1,6 +1,6 @@
 # 形式化验证（TLA+ / TLC）
 
-本目录用 TLA+ 对并发与安全关键协议建模，并用 TLC 穷举所有可达状态进行检查。核心并发协议（目标配置锁、连接预热去重、后台任务生命周期）与安全协议（sudo 密码信息流）均已覆盖。
+本目录用 TLA+ 对并发与安全关键协议建模，并用 TLC 穷举所有可达状态进行检查。核心并发协议（目标配置锁、连接预热去重、任务生命周期）与安全协议（sudo 密码信息流）均已覆盖。
 
 ## 运行
 
@@ -22,7 +22,7 @@ npm run verify
 | --- | --- | --- |
 | `Lock.tla` | 目标配置锁（`src/lock.js`） | `MutualExclusion`、`GateExclusion`、`NoOwnedHusk`、`TypeOK` |
 | `Warmup.tla` | 连接预热去重（`src/ssh.js`） | `NoConcurrentTerminals`、`TerminalNeedsInteractive`、`NoTerminalWhileCached`、`SingleWarmup` |
-| `Jobs.tla` | 后台任务生命周期（`src/jobs.py`） | `NoCleanupWhileRunning`、`NoUnreadOutputLost`、`StatusConsistent`（定义性） |
+| `Jobs.tla` | 任务生命周期（前台/后台，`src/jobs.py`） | `NoCleanupWhileRunning`、`NoUnreadOutputLost`、`OutputBounded`、`OverflowStops`、`NoSuccessfulOverflow`、`StatusConsistent`（定义性） |
 | `Sudo.tla` | sudo 密码信息流与内存缓存（`src/sudo.js`、`src/sudocache.js`） | `ObservableSecrecy`、`CacheBounded`、`TypeOK` |
 
 保留为反例/对照（预期被 TLC 反证）：
@@ -64,17 +64,20 @@ npm run verify
 
 `Abort(c)` 只更新本调用方的 `st` 槽，不改动共享的预热/in-flight 状态，从结构上保证了取消隔离，另由 `test/ssh-warmup.test.mjs` 覆盖。该性质是一般 action 形式的时态公式，而 TLC 只支持 `<>[]`/`[]<>`，因此未列入 `Warmup.cfg`。
 
-## 后台任务生命周期
+## 任务生命周期
 
-`Jobs.tla` 对 `src/jobs.py` 建模：启动、写输出、正常结束、崩溃、kill、记录退出码、读取、清理，以及由存活状态、退出文件、killed 标记派生的状态。
+`Jobs.tla` 对 `src/jobs.py` 建模：启动、写输出、正常结束、崩溃、kill、记录退出码、读取、清理，以及输出超限后的明确终止。年龄回收由 `Age` 与 `ReapExpired` 显式建模，回收只允许在非运行状态发生。
 
-模型中的 `running` 表示 worker 存活。worker 会保持到进程组/会话内非僵尸成员全部退出，并由 worker 自身在 TERM 宽限期后升级为 KILL（`job_kill` 请求进程中断不影响升级）。实现侧要求 v3 worker 在连续两次扫描确认无成员后写 `done` 收尾标记；对 v3 任务，没有 `done` 的 `killed`/`completed` 一律报告 `lost` 并拒绝清理（v1/v2 旧任务沿用旧规则）。`Jobs.tla` 是简化抽象：模型中的 `lost` 只表示崩溃且无退出记录，不表示 v3 的 `done` 规则；`StatusConsistent` 是定义性一致性检查（`Status` 的分支本身即蕴含其取值），不能检测实现的 v3 派生；session 成员与清理拒绝也未建模。v3 规则由 `test/jobs.test.mjs` 覆盖。
+模型中的 `running` 表示 worker 存活。worker 会保持到进程组/会话内非僵尸成员全部退出，并由 worker 自身在 TERM 宽限期后升级为 KILL（bash `action:'kill'` 请求进程中断不影响升级）。实现侧要求 v3+ worker 在成员退出且日志线程读到 EOF 后，连续两次扫描确认无成员才写 `done`；没有 `done` 的 `killed`/`completed` 一律报告 `lost` 并拒绝清理（v1/v2 旧任务沿用旧规则）。`Jobs.tla` 是简化抽象：模型中的 `lost` 只表示崩溃且无退出记录，不表示 v3+ 的 `done` 规则；`StatusConsistent` 是定义性一致性检查，不能检测实现的 v3+ 派生。进程组/会话、日志线程、总预留锁、UTF-8 分页和 v3+ 规则由 `test/jobs.test.mjs` 覆盖。
 
 验证的性质：
 
 - `NoCleanupWhileRunning`：进程存活时绝不删除任务目录；
-- `NoUnreadOutputLost`：未读到输出末尾时绝不删除任务目录（清理要求本次读取已到达文件末尾）；
-- `StatusConsistent`：模型内的定义性一致性检查（`Status` 的分支本身即蕴含其取值）；不覆盖实现的 v3 `done`/`lost` 派生。
+- `NoUnreadOutputLost`：未读到输出末尾时不会删除任务目录；唯一例外是由模型显式动作 `ReapExpired` 表示的“已结束且超过保留期”的年龄回收；
+- `OutputBounded`：保留日志不超过单任务上限；
+- `OverflowStops`：超限触发持久终止标记；
+- `NoSuccessfulOverflow`：超限不能报告为正常完成；
+- `StatusConsistent`：模型内的定义性状态一致性检查，不覆盖实现的 v3+ `done`/`lost` 派生。
 
 ## sudo 密码信息流
 
@@ -95,7 +98,7 @@ npm run verify
 | --- | --- | --- |
 | `Lock.tla` | `src/lock.js` | 锁/闸门目录与 owner 记录、staging+rename 发布、判定/恢复/释放 |
 | `Warmup.tla` | `src/ssh.js` | `masterWarmers`、`recentWarmFailures`、`establishControlMaster`、`waitForWarm` |
-| `Jobs.tla` | `src/jobs.py` | `start`/`state.json`/`exit`/`killed`、`alive`、output 读取与 `cleanup` |
+| `Jobs.tla` | `src/jobs.py` | `start`/`state.json`/`exit`/`killed`、`alive`、output 读取、`cleanup` 与年龄回收 |
 | `Sudo.tla` | `src/sudo.js`、`src/sudocache.js` | 终端读入、Unix socket 交付、内存缓存与到期、`sudo -S -v` 认证、`sudo -n` 执行、结果回传 |
 
 ## 局限

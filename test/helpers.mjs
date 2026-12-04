@@ -206,8 +206,14 @@ if (argv.includes('-G')) {
   const host = process.env.FAKE_SSH_IDENTITY_HOST || 'h'
   const user = process.env.FAKE_SSH_IDENTITY_USER || 'testuser'
   const port = process.env.FAKE_SSH_IDENTITY_PORT || '22'
+  process.stdout.write('controlpath ' + (process.env.FAKE_SSH_CONTROL_PATH || '/tmp/remote-ssh-cp') + '\\n')
   process.stdout.write('hostname ' + host + '\\nuser ' + user + '\\nport ' + port + '\\n')
   process.exit(0)
+}
+if (argv.includes('-O')) {
+  // No reused master exists in the local fixture. Closing is idempotently
+  // successful; checking reports the socket as absent.
+  process.exit(argv.includes('exit') ? 0 : 255)
 }
 const child = spawn('python3', [${JSON.stringify(bridge)}, argv.at(-1)], { stdio: 'inherit' })
 child.on('error', () => process.exit(1))
@@ -290,6 +296,10 @@ if [ "\${FAKE_SUDO_POLICY:-0}" = 1 ]; then
   printf 'sudo: user is not in the sudoers file.  This incident will be reported.\\n' >&2
   exit 1
 fi
+if [ "\${FAKE_SUDO_CONFIG_ERROR:-0}" = 1 ]; then
+  printf 'sudo: error in /etc/sudo.conf, line 0: unknown option "broken"\\n' >&2
+  exit 1
+fi
 if [ "$vflag" = 1 ]; then
   if [ "$readflag" = 1 ]; then
     if [ "\${FAKE_SUDO_SKIP_READ:-0}" = 1 ]; then : > "$statefile"; exit 0; fi
@@ -344,6 +354,7 @@ export async function installFakeSudo({
   skipRead = false,
   noTicket = false,
   policy = false,
+  configError = false,
   failAfterProbe = false,
   denyWrapper = false,
   preStderr = '',
@@ -366,6 +377,7 @@ export async function installFakeSudo({
     FAKE_SUDO_SKIP_READ: process.env.FAKE_SUDO_SKIP_READ,
     FAKE_SUDO_NO_TICKET: process.env.FAKE_SUDO_NO_TICKET,
     FAKE_SUDO_POLICY: process.env.FAKE_SUDO_POLICY,
+    FAKE_SUDO_CONFIG_ERROR: process.env.FAKE_SUDO_CONFIG_ERROR,
     FAKE_SUDO_FAIL_AFTER_PROBE: process.env.FAKE_SUDO_FAIL_AFTER_PROBE,
     FAKE_SUDO_DENY_WRAPPER: process.env.FAKE_SUDO_DENY_WRAPPER,
     FAKE_SUDO_PRE_STDERR: process.env.FAKE_SUDO_PRE_STDERR,
@@ -378,6 +390,7 @@ export async function installFakeSudo({
   process.env.FAKE_SUDO_SKIP_READ = skipRead ? '1' : '0'
   process.env.FAKE_SUDO_NO_TICKET = noTicket ? '1' : '0'
   process.env.FAKE_SUDO_POLICY = policy ? '1' : '0'
+  process.env.FAKE_SUDO_CONFIG_ERROR = configError ? '1' : '0'
   process.env.FAKE_SUDO_FAIL_AFTER_PROBE = failAfterProbe ? '1' : '0'
   process.env.FAKE_SUDO_DENY_WRAPPER = denyWrapper ? '1' : '0'
   process.env.FAKE_SUDO_PRE_STDERR = preStderr

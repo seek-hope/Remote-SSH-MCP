@@ -17,7 +17,7 @@ import { remoteCommand } from './helpers.mjs'
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url))
 const fakeSsh = `#!/usr/bin/env node
 const fs = require('node:fs')
-const { spawnSync } = require('node:child_process')
+const { spawn } = require('node:child_process')
 const argv = process.argv.slice(2)
 fs.appendFileSync(process.env.REMOTE_TEST_LOG, JSON.stringify({ argv, pid: process.pid }) + '\\n')
 if (argv.includes('-G')) { console.log('controlpath ' + process.env.REMOTE_SSH_CONTROL_DIR + '/fake'); process.exit(0) }
@@ -34,9 +34,9 @@ if (process.env.REMOTE_TEST_AUTH && !fs.existsSync(process.env.REMOTE_TEST_MASTE
   process.exit(255)
 }
 const command = argv.at(-1)
-const result = spawnSync('bash', ['-c', command], { stdio: 'inherit', env: process.env })
-if (result.error) throw result.error
-process.exit(result.status ?? 1)
+const child = spawn('bash', ['-c', command], { stdio: 'inherit', env: process.env })
+child.on('error', error => { throw error })
+child.on('close', code => process.exit(code ?? 1))
 `
 
 async function fixture(run) {
@@ -48,6 +48,7 @@ async function fixture(run) {
   const env = {
     PATH: `${dir}:${process.env.PATH}`, REMOTE_SSH_CONTROL_DIR: join(dir, 'control'),
     REMOTE_TEST_LOG: log, REMOTE_TEST_MASTER: join(dir, 'master'), REMOTE_SSH_JOB_DIR: join(dir, 'jobs'),
+    REMOTE_SSH_JOB_TOTAL_OUTPUT_LIMIT_BYTES: '67108864',
   }
   const prior = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
   Object.assign(process.env, env)
@@ -75,7 +76,7 @@ async function fixture(run) {
   }
 }
 
-test('the cancel workaround aborts zero and empty-string request ids', async () => {
+test('the SDK aborts zero and empty-string request ids', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-ssh-cancel-'))
   const server = createServer({ storeFile: join(dir, 'targets.json') })
   try {
@@ -94,46 +95,85 @@ test('the cancel workaround aborts zero and empty-string request ids', async () 
   }
 })
 
-test('MCP schemas, explicit target routing, CRUD and file operations', async () => fixture(async ({ dir, file, client, call, json, log }) => {
+test('MCP schemas, target routing, CRUD and file operations', async () => fixture(async ({ dir, file, client, call, json, log }) => {
   const { tools } = await client.listTools()
-  assert.deepEqual(tools.map(t => t.name).sort(), ['bash', 'edit', 'glob', 'grep', 'job_kill', 'job_output', 'read', 'remote_ssh_targets', 'sudo', 'write'])
-  for (const tool of tools.filter(t => t.name !== 'remote_ssh_targets')) assert.ok(tool.inputSchema.required.includes('target'))
+  assert.deepEqual(tools.map(t => t.name).sort(), ['bash', 'edit', 'read', 'ssh_target', 'sudo', 'write'])
+  for (const tool of tools.filter(t => t.name !== 'ssh_target')) {
+    assert.ok(tool.inputSchema.properties.target, `${tool.name} accepts target`)
+    assert.ok(!(tool.inputSchema.required ?? []).includes('target'), `${tool.name} does not require target`)
+  }
   for (const tool of tools) {
     assert.ok(!Object.keys(tool.inputSchema.properties).some(key => /password|passphrase/i.test(key)))
   }
-  assert.equal((await call('read', { file_path: 'x' })).isError, true)
-  assert.equal((await call('read', { target: 'absent', file_path: 'x' })).isError, true)
-  assert.equal((await call('remote_ssh_targets', { action: 'add', ssh: '-oProxyCommand=bad', root: dir })).isError, true)
-  assert.deepEqual(await json('remote_ssh_targets', { action: 'list' }), { targets: [], storeFile: file })
+  for (const removed of ['remote_ssh_targets', 'glob', 'grep', 'job_output', 'job_kill']) {
+    await assert.rejects(client.callTool({ name: removed, arguments: {} }), /not found/)
+  }
+  const noTargets = await call('read', { file_path: 'x' })
+  assert.equal(noTargets.isError, true)
+  assert.match(noTargets.content[0].text, /No targets are configured/)
+  assert.match((await call('read', { target: 'absent', file_path: 'x' })).content[0].text, /No targets are configured/)
+  assert.equal((await call('ssh_target', { action: 'add', ssh: '-oProxyCommand=bad', root: dir })).isError, true)
+  const incomplete = await call('ssh_target', { action: 'add', ssh: 'host' })
+  assert.equal(incomplete.isError, true)
+  assert.match(incomplete.content[0].text, /add requires "ssh" and "root"/)
+  assert.deepEqual(await json('ssh_target', { action: 'list' }), { targets: [], storeFile: file })
   assert.equal(await readFile(log, 'utf8').catch(() => ''), '')
   for (const name of ['alpha', 'beta']) {
-    await json('remote_ssh_targets', { action: 'add', name, ssh: `${name}-host:2200`, root: join(dir, name), create: true, controlPersist: 0 })
+    await json('ssh_target', { action: 'add', name, ssh: `${name}-host:2200`, root: join(dir, name), create: true, controlPersist: 0 })
   }
+  const ambiguous = await call('read', { file_path: 'x' })
+  assert.equal(ambiguous.isError, true)
+  assert.match(ambiguous.content[0].text, /target is required when multiple targets are configured \(alpha, beta\)/)
+  assert.match((await call('read', { target: 'absent', file_path: 'x' })).content[0].text, /Available targets: alpha, beta/)
   assert.equal((await stat(file)).mode & 0o777, 0o600)
   assert.equal((await readTargetStoreStrict(file))[0].port, 2200)
   const args = { target: 'alpha', file_path: "quote'$.txt" }
   assert.notEqual((await call('write', { ...args, content: 'hello 中文\nsecond\n' })).isError, true)
   assert.notEqual((await call('edit', { ...args, old_string: 'hello', new_string: '$& next' })).isError, true)
   assert.match((await call('read', args)).content[0].text, /1\t\$& next 中文/)
-  assert.match((await call('glob', { target: 'alpha', pattern: '**/*.txt' })).content[0].text, /quote/)
-  assert.match((await call('grep', { target: 'alpha', pattern: 'second' })).content[0].text, /2:second/)
-  assert.match((await call('grep', { target: 'alpha', pattern: 'second', path: args.file_path })).content[0].text, /2:second/)
-  assert.equal((await call('grep', { target: 'alpha', pattern: '[' })).isError, true)
+  const search = await call('bash', { target: 'alpha', command: 'grep -n second ' + shq(args.file_path) })
+  assert.match(search.content[0].text, /2:second/)
+  assert.match(search.content[0].text, /\[job_id: /)
   assert.equal((await call('read', { ...args, target: 'beta' })).isError, true)
-  assert.match((await call('bash', { target: 'beta', command: 'pwd; exit 7' })).content[0].text, /beta\n\[exit code: 7\]/)
+  assert.match((await call('bash', { target: 'beta', command: 'pwd; exit 7' })).content[0].text, /beta\n\n\[job_id: /)
   assert.equal((await call('read', { ...args, offset: 0 })).isError, true)
-  await json('remote_ssh_targets', { action: 'update', target: 'alpha', name: 'renamed', port: null })
+  await json('ssh_target', { action: 'update', target: 'alpha', name: 'renamed', port: null })
   assert.equal((await call('read', args)).isError, true)
   assert.equal((await readTargetStoreStrict(file))[0].port, undefined)
-  await json('remote_ssh_targets', { action: 'remove', target: 'renamed' })
-  assert.equal((await json('remote_ssh_targets', { action: 'list' })).targets.length, 1)
+  await json('ssh_target', { action: 'remove', target: 'renamed' })
+  assert.equal((await json('ssh_target', { action: 'list' })).targets.length, 1)
+  // With only one target left, target may be omitted.
+  assert.match((await call('bash', { command: 'pwd; exit 7' })).content[0].text, /beta\n\n\[job_id: /)
   const corrupt = '[{"name":"broken"}]'
   await writeFile(file, corrupt)
-  assert.equal((await call('remote_ssh_targets', { action: 'add', name: 'x', ssh: 'host', root: dir })).isError, true)
+  assert.equal((await call('ssh_target', { action: 'add', name: 'x', ssh: 'host', root: dir })).isError, true)
   assert.equal(await readFile(file, 'utf8'), corrupt)
 }))
 
-test('MCP exposes authentication, timeout and job safety guidance in tool metadata', async () => fixture(async ({ client }) => {
+test('REMOTE_SSH_DEFAULT_TARGET resolves an omitted target without hiding ambiguity', async () => fixture(async ({ dir, json, call }) => {
+  for (const name of ['one', 'two']) {
+    await json('ssh_target', { action: 'add', name, ssh: `${name}-host`, root: join(dir, name), create: true, controlPersist: 0 })
+  }
+  process.env.REMOTE_SSH_DEFAULT_TARGET = 'two'
+  try {
+    assert.match((await call('bash', { command: 'pwd' })).content[0].text, /two\n\n\[job_id: /)
+    // An explicit target still wins over the configured default; surrounding
+    // whitespace is harmless.
+    assert.match((await call('bash', { target: ' one ', command: 'pwd' })).content[0].text, /one\n\n\[job_id: /)
+    process.env.REMOTE_SSH_DEFAULT_TARGET = 'missing'
+    const missing = await call('bash', { command: 'pwd' })
+    assert.equal(missing.isError, true)
+    assert.match(missing.content[0].text, /REMOTE_SSH_DEFAULT_TARGET names "missing".*available targets are: one, two/)
+  } finally {
+    delete process.env.REMOTE_SSH_DEFAULT_TARGET
+  }
+  // Clearing the misconfigured default restores the explicit-choice error.
+  const ambiguous = await call('bash', { command: 'pwd' })
+  assert.equal(ambiguous.isError, true)
+  assert.match(ambiguous.content[0].text, /target is required when multiple targets are configured \(one, two\)/)
+}))
+
+test('MCP exposes authentication, timeout and job safety guidance in tool metadata', async () => fixture(async ({ client, call, log }) => {
   const { tools } = await client.listTools()
   const byName = Object.fromEntries(tools.map(tool => [tool.name, tool]))
   for (const tool of tools) {
@@ -152,30 +192,34 @@ test('MCP exposes authentication, timeout and job safety guidance in tool metada
       assert.doesNotMatch(pattern, /\\0/, `${tool.name} schema pattern uses a NUL escape: ${pattern}`)
     }
   }
-  const output = byName.job_output.inputSchema.properties
-  assert.match(output.offset.description, /0-based byte offset/)
+  const output = byName.bash.inputSchema.properties
+  assert.match(output.offset.description, /Byte offset/)
   assert.match(output.limit.description, /bytes.*65536/)
   assert.equal(output.limit.maximum, 65536)
   assert.equal(output.limit.minimum, 4)
-  assert.match(output.cleanup.description, /Permanently delete/)
-  assert.equal(byName.job_output.annotations.readOnlyHint, false)
-  assert.match(byName.job_output.description, /has_more:false.*not that the job ended/)
-  assert.match(byName.job_output.description, /check exit_code/)
-  for (const name of ['job_output', 'job_kill']) assert.match(byName[name].description, /120 seconds/)
-  assert.match(byName.job_kill.description, /escalates TERM to SIGKILL/)
-  assert.match(byName.bash.description, /query it before retrying/)
-  assert.match(byName.bash.inputSchema.properties.run_in_background.description, /timeoutMs is ignored/)
-  assert.match(byName.sudo.inputSchema.properties.timeoutMs.description, /excludes prior SSH connection preparation/)
+  assert.match(output.cleanup.description, /permanently delete/)
+  assert.equal(byName.bash.annotations.readOnlyHint, false)
+  assert.match(byName.bash.description, /including sudo/)
+  assert.match(byName.bash.description, /next_offset/)
+  assert.match(byName.sudo.inputSchema.properties.timeoutMs.description, /excluding connection preparation/)
   assert.match(byName.sudo.description, /remote command may continue/)
-  assert.match(byName.remote_ssh_targets.description, /remove deletes only the target configuration/)
-  assert.match(byName.remote_ssh_targets.description, /disconnect closes a shared ControlMaster/)
+  assert.match(byName.ssh_target.description, /remove only deletes configuration/)
+  assert.match(byName.ssh_target.description, /disconnect may interrupt/)
   assert.match(byName.edit.description, /4 MiB/)
-  assert.match(byName.grep.description, /node_modules/)
-  assert.match(byName.glob.description, /newest-modification-first/)
+  assert.deepEqual(byName.read.annotations.readOnlyHint, true)
+  assert.equal(output.action.enum.length, 4)
+  const beforeInvalid = await readFile(log, 'utf8').catch(() => '')
+  for (const args of [
+    { action: 'output', command: 'true', job_id: '123e4567-e89b-12d3-a456-426614174000' },
+    { action: 'start', command: 'true', timeoutMs: 1 },
+    { action: 'kill', job_id: '../../bad' },
+    { command: 'true', job_id: '123e4567-e89b-12d3-a456-426614174000' },
+  ]) assert.equal((await call('bash', args)).isError, true)
+  assert.equal(await readFile(log, 'utf8').catch(() => ''), beforeInvalid, 'invalid actions do not contact SSH')
 }))
 
 test('background jobs preserve final output, paginate, survive a client restart and can be killed', async () => fixture(async ({ dir, file, env, call, json }) => {
-  await json('remote_ssh_targets', { action: 'add', name: 'jobs', ssh: 'job-host', root: dir, controlPersist: 0 })
+  await json('ssh_target', { action: 'add', name: 'jobs', ssh: 'job-host', root: dir, controlPersist: 0 })
   const started = JSON.parse((await call('bash', { target: 'jobs', command: "printf 'first-second'; exit 7", run_in_background: true })).content[0].text)
   const args = { target: 'jobs', job_id: started.job_id }
   const transport = new StdioClientTransport({ command: process.execPath, args: [CLI, '--targets', file], env, stderr: 'pipe' })
@@ -185,7 +229,7 @@ test('background jobs preserve final output, paginate, survive a client restart 
     assert.equal(restarted.getNegotiatedProtocolVersion(), '2026-07-28')
     let result
     for (let i = 0; i < 50; i++) {
-      result = JSON.parse((await restarted.callTool({ name: 'job_output', arguments: { ...args, limit: 5 } })).content[0].text)
+      result = JSON.parse((await restarted.callTool({ name: 'bash', arguments: { ...args, action: 'output', limit: 5 } })).content[0].text)
       if (result.status !== 'running') break
       await delay(20)
     }
@@ -194,7 +238,7 @@ test('background jobs preserve final output, paginate, survive a client restart 
     assert.equal(result.output, 'first')
     assert.equal(result.next_offset, 5)
     assert.equal(result.has_more, true)
-    const last = await json('job_output', { ...args, offset: result.next_offset, cleanup: true })
+    const last = await json('bash', { ...args, action: 'output', offset: result.next_offset, cleanup: true })
     assert.equal(last.output, '-second')
     assert.equal(last.cleaned_up, true)
   } finally {
@@ -202,12 +246,12 @@ test('background jobs preserve final output, paginate, survive a client restart 
   }
   const long = JSON.parse((await call('bash', { target: 'jobs', command: 'sleep 30', run_in_background: true })).content[0].text)
   try {
-    const killed = await json('job_kill', { target: 'jobs', job_id: long.job_id })
+    const killed = await json('bash', { target: 'jobs', action: 'kill', job_id: long.job_id })
     assert.equal(killed.status, 'killed')
   } finally {
-    await json('job_output', { target: 'jobs', job_id: long.job_id, cleanup: true })
+    await json('bash', { target: 'jobs', action: 'output', job_id: long.job_id, cleanup: true })
   }
-  assert.equal((await call('job_kill', { target: 'jobs', job_id: '../../something' })).isError, true)
+  assert.equal((await call('bash', { target: 'jobs', action: 'kill', job_id: '../../something' })).isError, true)
 }))
 
 test('password authentication launches a terminal with standard SSH flags and reuses its master', async () => fixture(async ({ dir, log }) => {
@@ -246,14 +290,14 @@ test('target validation rejects duplicates and secrets; paths and IPv6 normalize
 })
 
 test('MCP cancellation reaches the SSH subprocess', async () => fixture(async ({ dir, json, call, log }) => {
-  await json('remote_ssh_targets', { action: 'add', name: 'cancel', ssh: 'cancel-host', root: dir, controlPersist: 0 })
+  await json('ssh_target', { action: 'add', name: 'cancel', ssh: 'cancel-host', root: dir, controlPersist: 0 })
   const controller = new AbortController()
   const running = call('bash', { target: 'cancel', command: 'sleep 1.5' }, { signal: controller.signal }).catch(error => error)
   let pid
   try {
     for (let i = 0; i < 100; i++) {
       const calls = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse)
-      pid = calls.find(row => remoteCommand(row.argv).includes('sleep 1.5'))?.pid
+      pid = calls.find(row => !row.argv.includes('-O') && !row.argv.includes('-G') && !row.argv.includes('-f') && remoteCommand(row.argv).includes('python3 -I -X utf8 -c'))?.pid
       if (pid) break
       await delay(10)
     }
@@ -272,54 +316,49 @@ test('MCP cancellation reaches the SSH subprocess', async () => fixture(async ({
   }
 }))
 
-test('independent stdio clients run concurrent calls on shared and different hosts with isolated cancellation', async () => fixture(async ({ dir, file, env, json, log }) => {
+test('independent stdio clients isolate a cancelled long request from other jobs', async () => fixture(async ({ dir, file, env, json, log }) => {
   await writeFile(env.REMOTE_TEST_MASTER, '')
   for (const [name, ssh] of [['alpha', 'shared-host'], ['alpha-other-root', 'shared-host'], ['beta', 'other-host']]) {
-    await json('remote_ssh_targets', { action: 'add', name, ssh, root: join(dir, name), create: true })
+    await json('ssh_target', { action: 'add', name, ssh, root: join(dir, name), create: true })
   }
   const clients = [0, 1].map(i => new Client({ name: `agent-${i}`, version: '1' }, { versionNegotiation: { mode: 'auto' } }))
-  const release = join(dir, 'release')
-  const targets = ['alpha', 'beta', 'alpha-other-root', 'alpha', 'beta', 'alpha-other-root']
   const controller = new AbortController()
-  const pending = []
+  const release = join(dir, 'release')
   try {
     await Promise.all(clients.map(client => client.connect(new StdioClientTransport({
       command: process.execPath, args: [CLI, '--targets', file], env, stderr: 'pipe',
     }))))
-    for (const [i, target] of targets.entries()) {
-      const command = `touch ${shq(join(dir, `started-${i}`))}; while [ ! -f ${shq(release)} ]; do sleep 0.02; done; printf 'call-${i}:'; pwd`
-      pending.push(clients[i % 2].callTool({ name: 'bash', arguments: { target, command } }, i === 0 ? { signal: controller.signal } : undefined).catch(error => error))
-    }
-    let started
-    for (let i = 0; i < 300; i++) {
-      started = await Promise.all(targets.map((_, i) => stat(join(dir, `started-${i}`)).then(() => true, () => false)))
-      if (started.every(Boolean)) break
-      await delay(10)
-    }
-    assert.ok(started.every(Boolean), 'All six commands entered before any was released')
-    const calls = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse)
-    const pid = calls.find(row => remoteCommand(row.argv).includes('started-0'))?.pid
-    assert.ok(pid)
+    const started = JSON.parse((await clients[0].callTool({ name: 'bash', arguments: {
+      target: 'alpha', action: 'start', command: `while [ ! -f ${shq(release)} ]; do sleep 0.02; done; printf cancelled-job`,
+    } })).content[0].text)
+    assert.ok(started.job_id)
+    const cancelled = clients[0].callTool({ name: 'bash', arguments: {
+      target: 'alpha', action: 'output', job_id: started.job_id,
+    } }, { signal: controller.signal }).catch(error => error)
+    const others = ['beta', 'alpha-other-root', 'alpha'].map((target, i) => clients[i % 2].callTool({ name: 'bash', arguments: {
+      target, command: `printf other-${i}`,
+    } }))
     controller.abort()
-    assert.ok(await pending[0] instanceof Error)
-    let exited = false
-    for (let i = 0; i < 100 && !exited; i++) {
-      try { process.kill(pid, 0) } catch (error) { if (error.code === 'ESRCH') exited = true; else throw error }
-      if (!exited) await delay(10)
-    }
-    assert.ok(exited, 'Cancellation reached only the selected SSH subprocess')
-    await writeFile(release, '')
-    for (const [i, result] of (await Promise.all(pending)).entries()) {
-      if (i === 0) continue
+    assert.ok(await cancelled instanceof Error)
+    for (const [i, result] of (await Promise.all(others)).entries()) {
       assert.notEqual(result.isError, true)
-      assert.equal(result.content[0].text.trim(), `call-${i}:${join(dir, targets[i])}\n[exit code: 0]`)
+      assert.match(result.content[0].text, new RegExp(`other-${i}`))
     }
-    const after = await clients[0].callTool({ name: 'bash', arguments: { target: 'alpha', command: 'printf still-connected' } })
-    assert.equal(after.content[0].text, 'still-connected\n[exit code: 0]')
+    await writeFile(release, '')
+    let result
+    for (let i = 0; i < 100; i++) {
+      result = JSON.parse((await clients[1].callTool({ name: 'bash', arguments: {
+        target: 'alpha', action: 'output', job_id: started.job_id,
+      } })).content[0].text)
+      if (result.status !== 'running') break
+      await delay(20)
+    }
+    assert.equal(result.status, 'completed')
+    assert.equal(result.output, 'cancelled-job')
+    await json('bash', { target: 'alpha', action: 'output', job_id: started.job_id, cleanup: true })
   } finally {
     controller.abort()
     await writeFile(release, '')
-    await Promise.all(pending)
     await Promise.all(clients.map(client => client.close()))
   }
 }))
@@ -343,15 +382,15 @@ test('stdio supports legacy MCP initialization and keeps stdout protocol-only', 
     for (let i = 0; i < 100 && !responses.some(r => r.id === 1); i++) await delay(10)
     const initialized = responses.find(r => r.id === 1)?.result
     assert.equal(initialized.serverInfo.name, 'remote-ssh')
-    assert.match(initialized.instructions, /Use the sudo tool/)
-    assert.match(initialized.instructions, /Never request passwords in chat/)
-    assert.match(initialized.instructions, /Connection preparation precedes command timeouts/)
-    assert.match(initialized.instructions, /Check remote state before retrying/)
-    assert.match(initialized.instructions, /has_more:false is not proof of completion/)
+    assert.match(initialized.instructions, /Use the sudo tool for password authentication/)
+    assert.match(initialized.instructions, /never accepted in tool arguments, logs or chat/)
+    assert.match(initialized.instructions, /Connection preparation precedes/)
+    assert.match(initialized.instructions, /Inspect remote state before retrying side effects/)
+    assert.match(initialized.instructions, /has_more:false alone does not prove completion/)
     send({ jsonrpc: '2.0', method: 'notifications/initialized' })
     send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
     for (let i = 0; i < 100 && !responses.some(r => r.id === 2); i++) await delay(10)
-    assert.equal(responses.find(r => r.id === 2)?.result.tools.length, 10)
+    assert.equal(responses.find(r => r.id === 2)?.result.tools.length, 6)
   } finally {
     child.stdin.end()
     const deadline = setTimeout(() => child.kill('SIGKILL'), 2000)

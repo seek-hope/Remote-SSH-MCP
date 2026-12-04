@@ -6,16 +6,43 @@
  * keep a single import site.
  */
 
-import { open, writeFile, rename, rm, mkdir, readdir, stat, chmod } from 'node:fs/promises'
+import { open, writeFile, rename, rm, mkdir, readdir, stat, lstat, realpath, chmod } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { parseTargets } from './target.js'
 
-export { withStoreLock, _lockTestHooks } from './lock.js'
+import { withStoreLock as withFileLock, _lockTestHooks } from './lock.js'
+
+export { _lockTestHooks }
 
 const TMP_PREFIX = '.remote-ssh-targets.'
 const TMP_SUFFIX = '.tmp'
+
+/** Follow one symlink chain once; absent stores retain their creation path. */
+async function canonicalStore(file) {
+  let info
+  try {
+    info = await lstat(file)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return file
+    throw error
+  }
+  if (!info.isSymbolicLink()) return file
+  try {
+    return await realpath(file)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`target store ${file} is a symlink to a missing path; refusing to treat it as empty or replace the link`)
+    }
+    throw error
+  }
+}
+
+export async function withStoreLock(file, callback, options) {
+  return withFileLock(await canonicalStore(file), callback, options)
+}
+
 /** A tmp file this old can only be a leftover from a killed writer. */
 const STALE_TMP_MS = 5 * 60 * 1000
 
@@ -49,6 +76,7 @@ async function sweepStaleTmp(dir) {
  * @param {import('./target.js').RemoteTarget[]} targets
  */
 export async function saveTargetStore(file, targets) {
+  file = await canonicalStore(file)
   const dir = dirname(file)
   await mkdir(dir, { recursive: true })
   await sweepStaleTmp(dir)
@@ -92,6 +120,7 @@ const MAX_STORE_BYTES = 8 * 1024 * 1024
  * undefined (no store yet).
  */
 async function readStoreFile(file) {
+  file = await canonicalStore(file)
   let handle
   try {
     handle = await open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0))

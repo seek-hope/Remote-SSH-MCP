@@ -62,6 +62,8 @@ const DEFAULT_TIMEOUT_MS = 300_000
 const DEFAULT_PROMPT_TIMEOUT_MS = 150_000
 const SUDO_MAX_STDOUT = 512 * 1024
 const SUDO_MAX_STDERR = 64 * 1024
+const DEFAULT_STDOUT = 32 * 1024
+const DEFAULT_STDERR = 8 * 1024
 /** Room for the START marker before command output is capped for the caller. */
 const SUDO_MARK_MARGIN = 1024
 /** A sudo password is short; anything larger is a broken local client. */
@@ -69,8 +71,12 @@ const MAX_PASSWORD_BYTES = 8 * 1024
 /** How long the drain waits for the password line/EOF before refusing. */
 const DRAIN_TIMEOUT_SECONDS = 5
 
+/** sudo configuration/plugin failures that a password cannot fix. */
+const CONFIG_RE = /no valid sudoers sources|unable to initialize policy plugin|error in \/|sudoers file.*(?:syntax|parse)|unknown option/i
 /** sudo policy/configuration refusals a password cannot fix. */
 const POLICY_RE = /not in the sudoers file|not allowed to execute|command not allowed|no tty present|a terminal is required|must have a tty|requiretty|no askpass program/i
+/** An authentication failure a fresh password can address. */
+const AUTH_RE = /incorrect password|password is required|no password was provided|authentication failure|sorry, try again|incorrect passphrase/i
 /** The remote shell could not find sudo itself. */
 const SETUP_RE = /(?:^|\n)(?:sh|bash): (?:sudo: )?(?:command )?not found|sudo: (?:command )?not found/i
 
@@ -682,8 +688,18 @@ async function executeSudo(target, { command, workdir, mode, password, timeoutMs
     if (SETUP_RE.test(detail)) {
       return { ok: false, error: `sudo is not available on the remote host: ${detail || 'command not found'}` }
     }
+    if (CONFIG_RE.test(detail)) {
+      return { ok: false, error: `sudo configuration error on "${target.name}": ${detail}` }
+    }
     if (POLICY_RE.test(detail)) {
       return { ok: false, error: `sudo is not permitted on "${target.name}": ${detail}` }
+    }
+    // Only a recognizable authentication challenge justifies collecting a
+    // password. Configuration/audit/plugin errors must surface as-is; opening a
+    // terminal for them would just waste the user's time and can look like a
+    // rejected password.
+    if (mode === 'password' && !AUTH_RE.test(detail)) {
+      return { ok: false, error: `sudo failed before authentication completed on "${target.name}"${detail ? `: ${detail}` : ''}` }
     }
     return {
       ok: false,
@@ -731,11 +747,32 @@ export async function runSudoCommand(target, {
   workdir,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   promptTimeoutMs = DEFAULT_PROMPT_TIMEOUT_MS,
+  maxStdout = DEFAULT_STDOUT,
+  maxStderr = DEFAULT_STDERR,
   signal,
 }) {
+  for (const [name, value, maximum] of [
+    ['timeoutMs', timeoutMs, 600_000], ['promptTimeoutMs', promptTimeoutMs, DEFAULT_PROMPT_TIMEOUT_MS],
+    ['maxStdout', maxStdout, SUDO_MAX_STDOUT], ['maxStderr', maxStderr, SUDO_MAX_STDERR],
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new Error(`invalid sudo ${name}: expected an integer between 1 and ${maximum}`)
+  }
   const deadline = Date.now() + timeoutMs
   const remaining = () => Math.max(0, deadline - Date.now())
   const timedOut = () => ({ ok: false, timedOut: true, error: `sudo command did not finish within ${timeoutMs}ms` })
+  const finish = (result) => {
+    if (!Number.isSafeInteger(maxStdout) || maxStdout < 1 || maxStdout > SUDO_MAX_STDOUT
+      || !Number.isSafeInteger(maxStderr) || maxStderr < 1 || maxStderr > SUDO_MAX_STDERR) throw new Error('invalid sudo output budget')
+    const stdoutInfo = capCommandOutput(result.stdout ?? '', maxStdout)
+    const stderrInfo = capCommandOutput(result.stderr ?? '', maxStderr)
+    return {
+      ...result,
+      stdout: stdoutInfo.text,
+      stderr: stderrInfo.text,
+      stdoutTruncated: result.stdoutTruncated === true || stdoutInfo.truncated,
+      stderrTruncated: result.stderrTruncated === true || stderrInfo.truncated,
+    }
+  }
 
   // 1. Authentication-only probe: it executes no user code, so its result
   // cannot be forged into a second execution.
@@ -755,7 +792,7 @@ export async function runSudoCommand(target, {
       mode: 'command',
       timeoutMs: budget,
       signal,
-    })
+    }).then(finish)
   }
   if (!probe.authRequired) return probe
   if (signal?.aborted) return { ok: false, error: 'aborted' }
@@ -808,5 +845,5 @@ export async function runSudoCommand(target, {
       error: `sudo authentication failed on "${target.name}"${detail ? `: ${detail}` : ''}`,
     }
   }
-  return result
+  return finish(result)
 }

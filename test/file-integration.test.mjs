@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFile, readdir, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { makeEditTool, makeWriteTool } from '../src/tools/files.js'
 import { installLocalSsh } from './helpers.mjs'
 
@@ -63,6 +64,49 @@ test('remote write rejects a trailing high surrogate before touching the file', 
     await assert.rejects(write.execute({ file_path: file, content: 'broken\ud800' }, {}), /UTF-8/)
     assert.equal(await readFile(file, 'utf8'), 'original')
   })
+})
+
+test('remote writes preserve user xattrs and refuse hard-linked files', async () => {
+  await withLocalSsh(async (dir, _edit, write) => {
+    const file = join(dir, 'metadata.txt')
+    await writeFile(file, 'original')
+    const set = spawnSync('python3', ['-I', '-c',
+      'import os,sys; os.setxattr(sys.argv[1], "user.remote_ssh_test", b"preserve")', file,
+    ], { encoding: 'utf8' })
+    assert.equal(set.status, 0, set.stderr)
+    await write.execute({ file_path: file, content: 'next' }, {})
+    const get = spawnSync('python3', ['-I', '-c',
+      'import os,sys; print(os.getxattr(sys.argv[1], "user.remote_ssh_test").decode())', file,
+    ], { encoding: 'utf8' })
+    assert.equal(get.status, 0, get.stderr)
+    assert.equal(get.stdout.trim(), 'preserve')
+
+    const hard = join(dir, 'hard-linked.txt')
+    const source = join(dir, 'hard-source.txt')
+    await writeFile(source, 'source')
+    await link(source, hard)
+    await assert.rejects(write.execute({ file_path: hard, content: 'replacement' }, {}), /hard-linked/)
+    assert.equal(await readFile(source, 'utf8'), 'source')
+    assert.equal(await readFile(hard, 'utf8'), 'source')
+  })
+})
+
+test('a directory created by another writer keeps its existing permissions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-file-parent-race-'))
+  const helper = await readFile(new URL('../src/files.py', import.meta.url), 'utf8')
+  const parent = join(dir, 'shared')
+  const file = join(parent, 'file')
+  const injection = `import os\noriginal_mkdir = os.mkdir\ndef raced(path, mode):\n    original_mkdir(path, 0o770)\n    os.chmod(path, 0o770)\n    raise FileExistsError(path)\nos.mkdir = raced\n`
+  try {
+    const result = spawnSync('python3', ['-c', injection + helper, 'write', file, '1', '2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881'], {
+      input: 'x', encoding: 'utf8', timeout: 5000,
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal((await stat(parent)).mode & 0o777, 0o770, 'only a directory created by this helper may be chmodded')
+    assert.equal(await readFile(file, 'utf8'), 'x')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('remote writes fail closed if preserving existing permissions fails', async () => {

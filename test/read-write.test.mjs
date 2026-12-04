@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { chmod, mkdir, readFile, readdir, stat, writeFile, symlink, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { makeReadTool, makeWriteTool, makeEditTool } from '../src/tools/files.js'
-import { makeBashTool } from '../src/tools/bash.js'
+import { makeBashTool, normalizeBashArgs } from '../src/tools/bash.js'
 import { installLocalSsh, installFakeSsh } from './helpers.mjs'
 
 const MiB = 1024 * 1024
@@ -54,7 +54,7 @@ test('read caps complete lines at the source and resumes without wrong numbering
     for (let i = 0; i < shown.length; i++) assert.equal(shown[i], `${offset + i}\t${lines[offset + i - 1]}`)
     offset += shown.length
     if (offset <= lines.length) {
-      assert.match(out, /truncated/)
+      assert.match(out, /byte limit reached/)
       assert.ok(out.includes(`offset=${offset}`))
     } else assert.match(out, /End of file/)
     calls++
@@ -67,14 +67,15 @@ test('read handles chunk boundaries and rejects an oversized individual line', a
   const file = join(dir, 'text')
   const prefix = 'a'.repeat(65535) + '\n'
   await writeFile(file, prefix + '中文\nlast')
-  const out = await read.execute({ file_path: file, offset: 2, limit: 1 }, {})
+  const out = await read.execute({ file_path: file, offset: 2, limit: 1, max_bytes: MiB }, {})
   assert.match(out, /2\t中文/)
   assert.match(out, /Showing lines 2-2 of 3/)
-  await read.execute({ file_path: file, limit: 2000 }, {})
+  await read.execute({ file_path: file, limit: 2000, max_bytes: MiB }, {})
   await writeFile(file, 'x'.repeat(MiB))
-  const exact = await read.execute({ file_path: file }, {})
+  const exact = await read.execute({ file_path: file, max_bytes: MiB }, {})
   assert.match(exact, /End of file - total 1 lines/)
   await writeFile(file, 'x'.repeat(MiB + 1))
+  await assert.rejects(read.execute({ file_path: file, max_bytes: MiB }, {}), /line 1 exceeds/)
   await assert.rejects(read.execute({ file_path: file }, {}), /line 1 exceeds/)
   await assert.rejects(read.execute({ file_path: file, limit: 2001 }, {}), /limit/)
   await assert.rejects(read.execute({ file_path: file, offset: Number.MAX_SAFE_INTEGER + 1 }, {}), /safe integer/)
@@ -222,38 +223,62 @@ test('a path with an unpaired surrogate is rejected before execution', async () 
   )
 }))
 
-test('bash caps foreground stdout at 512 KiB and flags truncation', async () => {
+test('write and edit report an unknown commit outcome after a transport failure', async () => {
   const fake = await installFakeSsh()
-  process.env.FAKE_SSH_BIG = String(700 * 1024)
-  process.env.FAKE_SSH_MARK = '0'
+  process.env.FAKE_SSH_EXIT = '255'
+  process.env.FAKE_SSH_STDERR = 'Connection closed by remote host\n'
+  const target = { ssh: 'offline', name: 'fixture', root: '/', controlPersist: 0 }
   try {
-    const bash = makeBashTool({ ssh: 'h', name: 'fixture', root: '/', controlPersist: 0 })
-    const out = await bash.execute({ command: 'true' }, {})
-    assert.match(out, /\[stdout truncated; showing the tail\]/)
-    assert.match(out, /\[exit code: 0\]/)
-    const body = out.slice('[stdout truncated; showing the tail]\n'.length, out.indexOf('\n[exit code:'))
-    assert.ok(body.length <= 512 * 1024, `capped (${body.length})`)
-    assert.ok(body.length > 480 * 1024, `not silently tiny (${body.length})`)
+    await assert.rejects(
+      makeWriteTool(target).execute({ file_path: '/tmp/unknown', content: 'x' }, {}),
+      /outcome may be unknown; re-read the file before retrying/,
+    )
+    await assert.rejects(
+      makeEditTool(target).execute({ file_path: '/tmp/unknown', old_string: 'x', new_string: 'y' }, {}),
+      /outcome may be unknown; re-read the file before retrying/,
+    )
   } finally {
-    delete process.env.FAKE_SSH_BIG
-    delete process.env.FAKE_SSH_MARK
+    delete process.env.FAKE_SSH_EXIT
+    delete process.env.FAKE_SSH_STDERR
     await fake.cleanup()
   }
 })
 
-test('bash does not flag exactly 512 KiB of stdout as truncated', async () => {
-  const fake = await installFakeSsh()
-  process.env.FAKE_SSH_BIG = String(512 * 1024)
-  process.env.FAKE_SSH_MARK = '0'
+test('run_in_background:false remains valid for foreground calls', () => {
+  assert.equal(normalizeBashArgs({ command: 'true', run_in_background: false }).action, 'run')
+  assert.throws(
+    () => normalizeBashArgs({ action: 'run', command: 'true', run_in_background: true }),
+    /requires action start/,
+  )
+})
+
+test('bash foreground returns a bounded page and persistent complete output', async () => {
+  const fake = await installLocalSsh()
+  const dir = fake.dir
+  const previousJobs = process.env.REMOTE_SSH_JOB_DIR
+  process.env.REMOTE_SSH_JOB_DIR = join(dir, 'jobs')
   try {
-    const bash = makeBashTool({ ssh: 'h', name: 'fixture', root: '/', controlPersist: 0 })
-    const out = await bash.execute({ command: 'true' }, {})
-    assert.doesNotMatch(out, /stdout truncated/)
-    const body = out.slice(0, out.lastIndexOf('\n[exit code:'))
-    assert.equal(body.length, 512 * 1024)
+    const bash = makeBashTool({ ssh: 'h', name: 'fixture', root: dir, controlPersist: 0 })
+    const out = await bash.execute({ command: 'cat', stdin: 'hello stdin' }, {})
+    const id = out.match(/\[job_id: ([0-9a-f-]+)\]/)?.[1]
+    assert.ok(id)
+    assert.match(out, /hello stdin/)
+    assert.match(out, /status: completed; exit code: 0/)
+    const big = await bash.execute({ command: 'head -c 65536 /dev/zero | tr "\\0" A', limit: 4 }, {})
+    const bigId = big.match(/\[job_id: ([0-9a-f-]+)\]/)?.[1]
+    assert.ok(bigId)
+    assert.match(big, /output continues/)
+    let full
+    for (let i = 0; i < 100; i++) {
+      full = JSON.parse(await bash.execute({ action: 'output', job_id: bigId, limit: 65536 }, {}))
+      if (full.status !== 'running') break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.equal(full.output.length, 65536)
+    assert.equal(full.status, 'completed')
   } finally {
-    delete process.env.FAKE_SSH_BIG
-    delete process.env.FAKE_SSH_MARK
+    if (previousJobs === undefined) delete process.env.REMOTE_SSH_JOB_DIR
+    else process.env.REMOTE_SSH_JOB_DIR = previousJobs
     await fake.cleanup()
   }
 })

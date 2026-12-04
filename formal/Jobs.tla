@@ -1,82 +1,84 @@
 ---- MODULE Jobs ----
-\* Formal model of the remote background-job lifecycle in src/jobs.py.
-\*
-\* Scope: the safety contract exposed to callers
-\*   - a job directory is never removed while its worker is alive;
-\*   - a job directory is never removed while output is still unread (cleanup
-\*     requires the read to have reached the end of the output file);
-\*   - the reported status is derived only from recorded facts (running pid,
-\*     exit code, killed marker), so it can never contradict them.
-\*
-\* `SafeCleanup = FALSE` models a hypothetical cleanup that drops those checks;
-\* TLC then refutes NoUnreadOutputLost, showing the model is sensitive to the
-\* guard it is supposed to verify.
-
+\* Safety contract of the remote worker: bounded retained logs, explicit
+\* overflow termination, cleanup only after the reader consumed the log, and
+\* age-based retention that can remove only finished jobs after aging.
 EXTENDS Naturals, TLC
 
 CONSTANTS MaxBytes, SafeCleanup
 
 VARIABLES
-  exists,        \* job directory present
-  running,       \* worker process alive
-  exitRecorded,  \* exit file written
-  killed,        \* killed marker present
-  outLen,        \* bytes in the output file (monotonic)
-  readPos        \* offset reached by the caller's last read
+  exists, running, exitRecorded, killed, overflow, outLen, readPos, aged
 
-vars == <<exists, running, exitRecorded, killed, outLen, readPos>>
+vars == <<exists, running, exitRecorded, killed, overflow, outLen, readPos, aged>>
 
 Init ==
   /\ exists = FALSE
   /\ running = FALSE /\ exitRecorded = FALSE /\ killed = FALSE
-  /\ outLen = 0 /\ readPos = 0
+  /\ overflow = FALSE /\ outLen = 0 /\ readPos = 0 /\ aged = FALSE
 
 Start ==
   /\ ~exists
   /\ exists' = TRUE /\ running' = TRUE
   /\ exitRecorded' = FALSE /\ killed' = FALSE
-  /\ outLen' = 0 /\ readPos' = 0
+  /\ overflow' = FALSE /\ outLen' = 0 /\ readPos' = 0 /\ aged' = FALSE
 
 Emit ==
-  /\ exists /\ running /\ outLen < MaxBytes
+  /\ exists /\ running /\ ~overflow /\ outLen < MaxBytes
   /\ outLen' = outLen + 1
-  /\ UNCHANGED <<exists, running, exitRecorded, killed, readPos>>
+  /\ UNCHANGED <<exists, running, exitRecorded, killed, overflow, readPos, aged>>
+
+\* The next excess byte is discarded and atomically triggers termination.
+Overflow ==
+  /\ exists /\ running /\ ~overflow /\ outLen = MaxBytes
+  /\ overflow' = TRUE /\ killed' = TRUE /\ running' = FALSE
+  /\ UNCHANGED <<exists, exitRecorded, outLen, readPos, aged>>
 
 Finish ==
-  /\ exists /\ running
+  /\ exists /\ running /\ ~overflow
   /\ running' = FALSE /\ exitRecorded' = TRUE
-  /\ UNCHANGED <<exists, killed, outLen, readPos>>
+  /\ UNCHANGED <<exists, killed, overflow, outLen, readPos, aged>>
 
-\* The worker dies without the wrapper ever writing an exit code.
 CrashWorker ==
   /\ exists /\ running
   /\ running' = FALSE
-  /\ UNCHANGED <<exists, exitRecorded, killed, outLen, readPos>>
+  /\ UNCHANGED <<exists, exitRecorded, killed, overflow, outLen, readPos, aged>>
 
 Kill ==
   /\ exists /\ running
   /\ killed' = TRUE /\ running' = FALSE
-  /\ UNCHANGED <<exists, exitRecorded, outLen, readPos>>
+  /\ UNCHANGED <<exists, exitRecorded, overflow, outLen, readPos, aged>>
 
-\* The worker's `wait` returns and it writes the exit file.
 RecordExit ==
   /\ exists /\ ~running /\ ~exitRecorded
   /\ exitRecorded' = TRUE
-  /\ UNCHANGED <<exists, running, killed, outLen, readPos>>
+  /\ UNCHANGED <<exists, running, killed, overflow, outLen, readPos, aged>>
 
-\* Read one more byte (limit modelled as a single step).
 Read ==
   /\ exists
   /\ readPos' = (IF readPos + 1 > outLen THEN outLen ELSE readPos + 1)
-  /\ UNCHANGED <<exists, running, exitRecorded, killed, outLen>>
+  /\ UNCHANGED <<exists, running, exitRecorded, killed, overflow, outLen, aged>>
+
+\* Nondeterministic passage of the configured retention period.
+Age ==
+  /\ exists /\ ~aged
+  /\ aged' = TRUE
+  /\ UNCHANGED <<exists, running, exitRecorded, killed, overflow, outLen, readPos>>
 
 Cleanup ==
   /\ exists
   /\ (SafeCleanup = TRUE => (~running /\ readPos = outLen))
   /\ exists' = FALSE
-  /\ UNCHANGED <<running, exitRecorded, killed, outLen, readPos>>
+  /\ UNCHANGED <<running, exitRecorded, killed, overflow, outLen, readPos, aged>>
 
-Next == Start \/ Emit \/ Finish \/ CrashWorker \/ Kill \/ RecordExit \/ Read \/ Cleanup
+\* Retention may reclaim an aged job only after it stopped running. It does not
+\* require the reader to have consumed the log; this is the documented policy
+\* the model exposes instead of hiding it inside an implicit timer.
+ReapExpired ==
+  /\ exists /\ ~running /\ aged
+  /\ exists' = FALSE
+  /\ UNCHANGED <<running, exitRecorded, killed, overflow, outLen, readPos, aged>>
+
+Next == Start \/ Emit \/ Overflow \/ Finish \/ CrashWorker \/ Kill \/ RecordExit \/ Read \/ Age \/ Cleanup \/ ReapExpired
 
 Spec == Init /\ [][Next]_vars
 
@@ -92,16 +94,18 @@ TypeOK ==
   /\ running \in BOOLEAN
   /\ exitRecorded \in BOOLEAN
   /\ killed \in BOOLEAN
+  /\ overflow \in BOOLEAN
   /\ outLen \in 0..MaxBytes
   /\ readPos \in 0..MaxBytes
+  /\ aged \in BOOLEAN
 
-\* SAFETY: a job directory is never removed while its worker is alive.
 NoCleanupWhileRunning == ~exists => ~running
-
-\* SAFETY: a job directory is never removed with output still unread.
-NoUnreadOutputLost == ~exists => readPos = outLen
-
-\* SAFETY: the reported status never contradicts the recorded facts.
+\* Readable output is preserved unless the job was both finished and passed
+\* the configured retention age. Running jobs can never be aged out.
+NoUnreadOutputLost == ~exists => (readPos = outLen \/ aged)
+OutputBounded == outLen <= MaxBytes
+OverflowStops == overflow => killed
+NoSuccessfulOverflow == overflow => Status # "completed"
 StatusConsistent ==
   /\ (Status = "killed") => killed
   /\ (Status = "completed") => exitRecorded

@@ -41,6 +41,26 @@ const masterWarmers = new Map()
 const recentWarmFailures = new Map()
 const WARM_FAILURE_RETRY_MS = 30_000
 
+/** A short-lived performance hint only; a real transport result always wins. */
+const masterHealth = new Map()
+const DEFAULT_HEALTH_CACHE_MS = 30_000
+const MAX_HEALTH_CACHE_MS = 60_000
+
+function healthCacheMs() {
+  const raw = process.env.REMOTE_SSH_HEALTH_CACHE_MS
+  const value = raw === undefined ? DEFAULT_HEALTH_CACHE_MS : Number(raw)
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_HEALTH_CACHE_MS || (raw !== undefined && raw.trim() === '')) {
+    throw new Error(`REMOTE_SSH_HEALTH_CACHE_MS must be an integer between 0 and ${MAX_HEALTH_CACHE_MS}`)
+  }
+  return value
+}
+
+function invalidateMasterHealth() {
+  // Aliases can share one resolved ControlPath. Dropping every short-lived hint
+  // is cheaper than retaining a stale alias after a disconnect/transport error.
+  masterHealth.clear()
+}
+
 // Keep host/key/proxy settings, but do not inherit interactive login commands,
 // forwarding or local commands from the user's config: the service's command
 // channel is not an interactive session. Older clients lack the newer session
@@ -122,6 +142,12 @@ async function ensureControlDir() {
   await ensurePrivateDir(controlDir())
 }
 
+/** Optional isolated OpenSSH client configuration; normal OpenSSH lookup is unchanged. */
+function clientConfigArgs() {
+  const file = process.env.REMOTE_SSH_SSH_CONFIG_FILE
+  return file === undefined ? [] : ['-F', file]
+}
+
 /** [-p port] for targets that override the port. */
 function portArgs(target) {
   return target.port !== undefined ? ['-p', String(target.port)] : []
@@ -180,10 +206,14 @@ export async function sshSpawn(opts, command) {
   if (remoteArgBytes > MAX_REMOTE_ARG_BYTES) {
     throw new Error(`remote command is too large for one ssh argument (${remoteArgBytes} bytes encoded, limit ${MAX_REMOTE_ARG_BYTES}); use bash run_in_background, or write the script to a remote file and run it`)
   }
+  // Isolated integration environments can supply a client config without
+  // changing HOME or a developer's real ~/.ssh/config. Normal calls leave
+  // this unset and OpenSSH retains its standard configuration resolution.
+  const configArgs = clientConfigArgs()
   return {
     command: 'ssh',
     // `--` ends option parsing so a destination can never be read as an option.
-    args: ['-T', ...SESSION_ARGS, ...keepaliveArgs(),
+    args: ['-T', ...configArgs, ...SESSION_ARGS, ...keepaliveArgs(),
       '-o', 'SessionType=default', '-o', 'StdinNull=no', '-o', 'ForkAfterAuthentication=no',
       '-o', 'ConnectTimeout=20', '-o', 'LogLevel=ERROR', '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes',
       ...ctl, ...portOptionArgs, '--', target, remoteArg],
@@ -485,6 +515,7 @@ export async function sshExec(opts) {
     wipeStdin = false,
   } = opts
   const wipe = () => { if (wipeStdin && Buffer.isBuffer(stdin)) stdin.fill(0) }
+  invalidateMasterHealth()
   let spec
   try {
     spec = await sshSpawn(opts, command)
@@ -516,6 +547,7 @@ export async function sshExec(opts) {
       if (outTotal > maxStdout) {
         return settle.resolve(Buffer.concat([Buffer.from(`[output truncated to last ${maxStdout} bytes]\n`), out]))
       }
+      if (effectiveControlPersist(opts) > 0) masterHealth.set(masterKey(opts), Date.now())
       settle.resolve(out)
     },
   })
@@ -555,6 +587,7 @@ export async function sshRun(opts) {
   // wrapper before the marker is printed. The marker is random per call.
   const wrapped = `( ${command}\n); __rc=$?; echo "${MARK}\${__rc}"`
   const wipe = () => { if (wipeStdin && Buffer.isBuffer(stdin)) stdin.fill(0) }
+  invalidateMasterHealth()
   let spec
   try {
     spec = await sshSpawn(opts, wrapped)
@@ -606,6 +639,9 @@ export async function sshRun(opts) {
     stdin, signal, timeoutMs, maxStdout, maxStderr, wipeStdin, onStdout: scanMarker, onStderr,
     onClose: ({ transportCode, timedOut, settled, outChunks, errChunks, errHeadChunks, outTotal, errTotal, settle }) => {
       if (settled) return
+      if (transportCode === 0 || markerCode !== undefined) {
+        if (effectiveControlPersist(opts) > 0) masterHealth.set(masterKey(opts), Date.now())
+      }
       // Decode once: a multi-byte character may straddle the outChunks/carry
       // boundary, and decoding the halves separately would corrupt it.
       const totalOutput = outTotal + (markerCode === undefined ? carry.length : 0)
@@ -670,18 +706,26 @@ export async function sshRun(opts) {
  * Resolves with { code, stdout, stderr }; throws only for an invalid op or a
  * control-directory setup failure.
  */
-export async function sshControl(target, op, timeoutMs = 20_000) {
+export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false } = {}) {
   if (op !== 'check' && op !== 'exit') throw new Error(`sshControl: unsupported operation "${op}"`)
   if (process.platform === 'win32') {
     return { code: 255, stdout: '', stderr: 'ControlMaster control operations are not supported on Windows' }
   }
-  if (effectiveControlPersist(target) <= 0) {
-    return { code: 255, stdout: '', stderr: `ControlPersist is disabled for "${target.name}"` }
-  }
+  // status/disconnect operate on an existing socket. ControlPersist only
+  // controls creation/reuse, so a master established earlier must remain
+  // closable after the target is changed to controlPersist: 0.
+  const ttl = healthCacheMs()
+  if (op === 'exit') invalidateMasterHealth()
+  const hintsEnabled = ttl > 0
   await ensureControlDir()
+  const key = masterKey(target)
+  // `disconnect` is authoritative even when OpenSSH cannot remove its socket.
+  if (op === 'check' && hintsEnabled && !fresh && Date.now() - (masterHealth.get(key) ?? -Infinity) < ttl) {
+    return { code: 0, stdout: 'recently verified ControlMaster', stderr: '' }
+  }
   // -O operations only address an existing socket: ControlMaster is not used.
   // `--` ends option parsing before the destination.
-  const args = ['-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR', '-o', `ControlPath=${controlDir()}/%C`, ...portArgs(target), '-O', op, '--', target.ssh]
+  const args = ['-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR', ...clientConfigArgs(), '-o', `ControlPath=${controlDir()}/%C`, ...portArgs(target), '-O', op, '--', target.ssh]
   return new Promise((resolve) => {
     let out = ''
     let err = ''
@@ -690,6 +734,8 @@ export async function sshControl(target, op, timeoutMs = 20_000) {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (op === 'exit' || code !== 0) masterHealth.delete(key)
+      else if (ttl > 0) masterHealth.set(key, Date.now())
       resolve({ code, stdout: out, stderr: err })
     }
     const child = spawn('ssh', args, { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -706,7 +752,7 @@ export async function sshControl(target, op, timeoutMs = 20_000) {
 
 /** Stable key for one ssh destination's master; all roots on a host share it. */
 function masterKey(target) {
-  return `${controlDir()}\u0000${target.ssh}\u0000${target.port ?? ''}`
+  return `${controlDir()}\u0000${process.env.REMOTE_SSH_SSH_CONFIG_FILE ?? ''}\u0000${target.ssh ?? target.target}\u0000${target.port ?? ''}`
 }
 
 async function warmControlMaster(target, options) {
@@ -924,6 +970,7 @@ export function buildConnectCommand(target) {
   if (seconds <= 0) return undefined
   const args = [
     'ssh', '-T',
+    ...clientConfigArgs(),
     ...SESSION_ARGS,
     '-o', 'ConnectTimeout=20',
     '-o', 'LogLevel=ERROR',

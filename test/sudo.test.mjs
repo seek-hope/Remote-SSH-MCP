@@ -100,6 +100,24 @@ test('a valid remote ticket runs the command once without a password or terminal
   }
 })
 
+test('invalid sudo limits are rejected before authentication or command execution', async () => {
+  const h = await harness({ ticket: true })
+  const dir = await mkdtemp(join(tmpdir(), 'remote-sudo-budget-'))
+  const marker = join(dir, 'executed')
+  try {
+    const tool = makeSudoTool(target, '/')
+    for (const bad of [{ max_stdout: 0 }, { max_stderr: 1024 * 1024 }, { timeoutMs: 0 }, { timeoutMs: 600001 }]) {
+      await assert.rejects(tool.execute({ command: `touch ${JSON.stringify(marker)}`, ...bad }, {}), /sudo:/)
+    }
+    await assert.rejects(readFile(marker), error => error.code === 'ENOENT')
+    assert.equal((await h.sudo.readLog()).length, 0, 'no sudo probe was started')
+    assert.equal((await h.ssh.readLog()).length, 0, 'no SSH connection was started')
+  } finally {
+    await h.cleanup()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('a password entered once is reused from memory without another prompt', async () => {
   const h = await harness({ password: 'fakepw' })
   try {
@@ -320,6 +338,19 @@ test('a sudo policy refusal never opens a password terminal', async () => {
   }
 })
 
+test('a sudo configuration error is reported without opening a password terminal', async () => {
+  const h = await harness({ configError: true })
+  try {
+    const result = await run()
+    assert.equal(result.ok, false)
+    assert.match(result.error, /sudo configuration error/)
+    assert.doesNotMatch(result.error, /authentication failed/)
+    assert.equal((await h.term.readLog()).length, 0, 'a configuration error is not an authentication challenge')
+  } finally {
+    await h.cleanup()
+  }
+})
+
 test('the command cannot read a password sudo did not consume', linux, async () => {
   // NOPASSWD simulation: the password is sent (the probe failed) but sudo
   // does not read it. The wrapper must drain it before user code starts.
@@ -428,7 +459,7 @@ test('a command that floods stderr and exits or kills itself is still reported a
 test('large sudo stdout is tail-truncated with the documented flag', async () => {
   const h = await harness({ password: 'fakepw' })
   try {
-    const result = await run({ command: 'python3 -c "import sys; sys.stdout.write(\'A\' * 700000)"' })
+    const result = await run({ command: 'python3 -c "import sys; sys.stdout.write(\'A\' * 700000)"', maxStdout: 512 * 1024 })
     assert.equal(result.ok, true, JSON.stringify(result))
     assert.equal(result.stdoutTruncated, true)
     assert.ok(result.stdout.length <= 512 * 1024, `capped (${result.stdout.length})`)
@@ -609,7 +640,7 @@ test('a short-budget waiter does not abort a shared prompt for a longer caller',
 test('a timed-out sudo command keeps output truncation flags', async () => {
   const h = await harness({ ticket: true })
   try {
-    const result = await run({ command: "head -c 600000 /dev/zero | tr '\\0' a; sleep 2", timeoutMs: 500 })
+    const result = await run({ command: "head -c 600000 /dev/zero | tr '\\0' a; sleep 2", timeoutMs: 500, maxStdout: 512 * 1024 })
     assert.equal(result.timedOut, true)
     assert.equal(result.stdoutTruncated, true)
     assert.ok(result.stdout.length <= 512 * 1024)
@@ -644,20 +675,34 @@ test('the sudo password socket is usable under a restrictive umask', { skip: pro
   }
 })
 
-test('sudo output caps exclude the wrapper START marker', async () => {
+test('sudo default output budgets are 32 KiB and 8 KiB', async () => {
   const h = await harness({ password: 'fakepw' })
   try {
     const out = await run({ command: 'head -c 524288 /dev/zero | tr "\\0" A' })
+    assert.equal(out.stdout.length, 32 * 1024)
+    assert.equal(out.stdoutTruncated, true)
+    const err = await run({ command: 'head -c 65536 /dev/zero | tr "\\0" E >&2' })
+    assert.equal(err.stderr.length, 8 * 1024)
+    assert.equal(err.stderrTruncated, true)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('sudo output caps exclude the wrapper START marker', async () => {
+  const h = await harness({ password: 'fakepw' })
+  try {
+    const out = await run({ command: 'head -c 524288 /dev/zero | tr "\\0" A', maxStdout: 512 * 1024 })
     assert.equal(out.ok, true, JSON.stringify(out))
     assert.equal(out.stdout.length, 512 * 1024)
     assert.equal(out.stdoutTruncated, false)
 
-    const err = await run({ command: 'head -c 65536 /dev/zero | tr "\\0" E >&2' })
+    const err = await run({ command: 'head -c 65536 /dev/zero | tr "\\0" E >&2', maxStderr: 64 * 1024 })
     assert.equal(err.ok, true, JSON.stringify(err))
     assert.equal(err.stderr.length, 64 * 1024)
     assert.equal(err.stderrTruncated, false)
 
-    const over = await run({ command: 'head -c 200000 /dev/zero | tr "\\0" E >&2' })
+    const over = await run({ command: 'head -c 200000 /dev/zero | tr "\\0" E >&2', maxStderr: 64 * 1024 })
     assert.equal(over.ok, true, JSON.stringify(over))
     assert.equal(over.stderr.length, 64 * 1024)
     assert.equal(over.stderrTruncated, true)
