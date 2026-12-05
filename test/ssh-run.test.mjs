@@ -359,12 +359,18 @@ test('host-key detection survives U+FFFD expansion outside the head', async () =
   try {
     setCachedSudoPassword(sudoCacheKey({ ssh: 'h' }), Buffer.from('x'))
     assert.equal(sudoCacheSize(), 1)
-    await assert.rejects(sshExec({ target: 'h', command: 'true', controlPersist: 0 }), /host key verification failed/i)
+    await assert.rejects(sshExec({ target: 'h', command: 'true', controlPersist: 0 }), error => {
+      assert.equal(error.code, 'HOST_KEY_VERIFICATION_FAILED')
+      return /host key verification failed/i.test(error.message)
+    })
     assert.equal(sudoCacheSize(), 0, 'sshExec detects the phrase before the decoded re-cap')
 
     setCachedSudoPassword(sudoCacheKey({ ssh: 'h' }), Buffer.from('x'))
     assert.equal(sudoCacheSize(), 1)
-    await assert.rejects(sshRun({ target: 'h', command: 'true', controlPersist: 0 }), /host key verification failed/i)
+    await assert.rejects(sshRun({ target: 'h', command: 'true', controlPersist: 0 }), error => {
+      assert.equal(error.code, 'HOST_KEY_VERIFICATION_FAILED')
+      return /host key verification failed/i.test(error.message)
+    })
     assert.equal(sudoCacheSize(), 0, 'sshRun detects the phrase before the decoded re-cap')
   } finally {
     delete process.env.FAKE_SSH_EXIT
@@ -595,4 +601,20 @@ test('resolveSshIdentity rejects an incomplete answer that closes cleanly', asyn
     await fake.cleanup()
   }
   assert.ok(Date.now() - started < 2000, `the close path, not the 5s timer (${Date.now() - started}ms)`)
+})
+
+test('resolveSshIdentity aborts promptly when signal aborts', async () => {
+  const fake = await installFakeSsh()
+  process.env.FAKE_SSH_G_MODE = 'partial'
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 50)
+  const started = Date.now()
+  try {
+    assert.equal(await resolveSshIdentity({ ssh: 'h' }, { timeoutMs: 5000, signal: controller.signal }), undefined)
+  } finally {
+    clearTimeout(timer)
+    delete process.env.FAKE_SSH_G_MODE
+    await fake.cleanup()
+  }
+  assert.ok(Date.now() - started < 1500, 'resolveSshIdentity returned promptly on abort')
 })

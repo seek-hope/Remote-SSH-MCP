@@ -397,6 +397,14 @@ test('the command exit code is preserved, including 255', async () => {
   try {
     assert.equal((await run({ command: 'exit 255' })).code, 255)
     assert.equal((await run({ command: 'exit 42' })).code, 42)
+    const result = await makeSudoTool({ ...target, root: '/' }).execute(
+      { command: 'printf partial; exit 42' },
+      {},
+      (text, extra) => ({ content: [{ type: 'text', text }], ...extra }),
+    )
+    assert.equal(result.isError, true)
+    assert.match(result.content[0].text, /partial/)
+    assert.match(result.content[0].text, /exit code: 42/)
   } finally {
     await h.cleanup()
   }
@@ -565,6 +573,30 @@ test('a changed resolved SSH identity drops the cached credential', async () => 
     if (previous === undefined) delete process.env.FAKE_SSH_IDENTITY_HOST
     else process.env.FAKE_SSH_IDENTITY_HOST = previous
     await h.cleanup()
+  }
+})
+
+test('a host-key failure after a cached password was offered drops exactly that credential', async () => {
+  const fake = await installFakeSsh()
+  await writeFile(join(fake.dir, 'ssh'), `#!${process.execPath}
+const argv = process.argv.slice(2)
+const command = Buffer.from(argv.at(-1).match(/printf %s ([A-Za-z0-9+/=]+)/)?.[1] ?? '', 'base64').toString()
+if (argv.includes('-G')) { console.log('hostname h\\nuser testuser\\nport 22\\n'); process.exit(0) }
+if (command.includes('__remote_ssh_drain')) { console.error('Host key verification failed.'); process.exit(255) }
+const mark = command.match(/__REMOTE_SSH_EXIT_[0-9a-f-]+__/)[0]
+const probe = command.match(/__REMOTE_SSH_SUDO_PROBE_[0-9a-f-]+__/)[0]
+console.error(probe)
+console.log(mark + '96')
+`, { mode: 0o755 })
+  const identity = await resolveSshIdentity(target)
+  setCachedSudoPassword(key, Buffer.from('old'), undefined, Date.now(), undefined, identity)
+  try {
+    const result = await run()
+    assert.equal(result.ok, false, JSON.stringify(result))
+    assert.match(result.error, /host key verification failed/)
+    assert.equal(sudoCacheSize(), 0, 'the credential offered to a changed host must not remain cached')
+  } finally {
+    await fake.cleanup()
   }
 })
 
@@ -744,6 +776,112 @@ test('a stderr flood after large pre-START noise still proves execution', async 
     assert.equal(result.stdout, 'DONE')
     assert.equal(result.stderrTruncated, true)
     assert.ok(result.stderr.length <= 64 * 1024)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('markerLineWatcher does not false-match an oversized line ending with the marker', () => {
+  const mark = '__REMOTE_SSH_SUDO_START_TEST__'
+  const payload = Buffer.from(`${'x'.repeat(5000)}${mark}\n`)
+  for (const split of [100, 4096, 4097, 4500, payload.length - mark.length - 1, payload.length - 5, payload.length]) {
+    let seen = false
+    const watch = markerLineWatcher(mark, () => { seen = true })
+    watch(payload.subarray(0, split))
+    watch(payload.subarray(split))
+    assert.equal(seen, false, `must not match oversized line split at ${split}`)
+  }
+})
+
+test('interrupting the sudo prompt fails fast instead of waiting out the prompt budget', async () => {
+  const h = await harness({ password: 'fakepw' })
+  const dir = await mkdtemp(join(tmpdir(), 'remote-sudo-sigint-'))
+  const launcher = join(dir, 'sigint-term.sh')
+  const previous = process.env.REMOTE_SSH_TERMINAL
+  await writeFile(launcher, `#!/usr/bin/env bash
+cmd="\${@: -1}"
+/bin/bash -c "$cmd" >/dev/null 2>&1 &
+pid=$!
+sleep 0.08
+kill -INT "$pid" 2>/dev/null || true
+wait "$pid" || true
+`, { mode: 0o700 })
+  process.env.REMOTE_SSH_TERMINAL = `bash ${launcher}`
+  const started = Date.now()
+  try {
+    const result = await run({ timeoutMs: 10_000 })
+    assert.equal(result.ok, false)
+    assert.match(result.error, /no sudo password entered/)
+    assert.ok(Date.now() - started < 3000, `failed promptly (${Date.now() - started}ms)`)
+  } finally {
+    if (previous === undefined) delete process.env.REMOTE_SSH_TERMINAL
+    else process.env.REMOTE_SSH_TERMINAL = previous
+    await rm(dir, { recursive: true, force: true })
+    await h.cleanup()
+  }
+})
+
+test('sudo-rs auth errors drop the cached credential and nosuid/locked errors never prompt', async () => {
+  const fake = await installFakeSsh()
+  const terminal = await installFakeTerminal({ password: 'fakepw' })
+  await writeFile(join(fake.dir, 'ssh'), `#!${process.execPath}
+const argv = process.argv.slice(2)
+const command = Buffer.from(argv.at(-1).match(/printf %s ([A-Za-z0-9+/=]+)/)?.[1] ?? '', 'base64').toString()
+if (argv.includes('-G')) { console.log('hostname h\\nuser testuser\\nport 22\\n'); process.exit(0) }
+const mark = command.match(/__REMOTE_SSH_EXIT_[0-9a-f-]+__/)?.[0]
+const probe = command.match(/__REMOTE_SSH_SUDO_PROBE_[0-9a-f-]+__/)?.[0]
+const auth = command.match(/(__REMOTE_SSH_SUDO_[0-9a-f-]+__)' >&2; exit 97/)?.[1]
+if (process.env.SUDO_ERR_KIND === 'sudo-rs-auth' && command.includes('-S')) {
+  console.error('sudo: Authentication failed, try again.')
+  if (auth) console.error(auth)
+  if (mark) console.log(mark + '97')
+  process.exit(0)
+}
+if (process.env.SUDO_ERR_KIND === 'nosuid' || process.env.SUDO_ERR_KIND === 'locked') {
+  console.error(process.env.SUDO_ERR_KIND === 'nosuid'
+    ? 'sudo: Effective uid is not 0, is sudo installed setuid root?'
+    : 'sudo: Account validation failure, is your account locked?')
+  if (probe) console.error(probe)
+  if (mark) console.log(mark + '96')
+  process.exit(0)
+}
+if (probe) console.error(probe)
+if (mark) console.log(mark + '96')
+`, { mode: 0o755 })
+  try {
+    const identity = await resolveSshIdentity(target)
+    setCachedSudoPassword(key, Buffer.from('bad'), undefined, Date.now(), undefined, identity)
+    process.env.SUDO_ERR_KIND = 'sudo-rs-auth'
+    const authErr = await run()
+    assert.equal(authErr.ok, false)
+    assert.match(authErr.error, /sudo authentication failed/)
+    assert.equal(sudoCacheSize(), 0)
+
+    process.env.SUDO_ERR_KIND = 'nosuid'
+    const nosuidErr = await run()
+    assert.equal(nosuidErr.ok, false)
+    assert.match(nosuidErr.error, /sudo configuration error/)
+    assert.equal((await terminal.readLog()).length, 0)
+
+    process.env.SUDO_ERR_KIND = 'locked'
+    const lockedErr = await run()
+    assert.equal(lockedErr.ok, false)
+    assert.match(lockedErr.error, /sudo is not permitted/)
+    assert.equal((await terminal.readLog()).length, 0)
+  } finally {
+    delete process.env.SUDO_ERR_KIND
+    await terminal.cleanup()
+    await fake.cleanup()
+  }
+})
+
+test('sudo commands starting with - execute through eval -- without option errors', async () => {
+  const h = await harness({ ticket: true })
+  try {
+    const result = await run({ command: '-nonexistent-sudo-cmd' })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(result.code, 127)
+    assert.doesNotMatch(result.stderr, /eval:.*(?:illegal|invalid) option/i)
   } finally {
     await h.cleanup()
   }

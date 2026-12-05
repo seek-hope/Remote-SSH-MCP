@@ -12,6 +12,25 @@ import { resolveRemote } from '../target.js'
 import { checkArgs, defTextTool } from '../toolkit.js'
 import { hasBinaryContent } from './files.js'
 
+function validateSudoArgs(args) {
+  const a = checkArgs('sudo', args, { command: 'string', workdir: '?string', timeoutMs: '?integer', max_stdout: '?integer', max_stderr: '?integer' })
+  if (a.command.length === 0) throw new Error('sudo: command must be a non-empty string')
+  if (hasBinaryContent(a.command)) throw new Error('sudo: command must be UTF-8 text without NUL bytes or unpaired surrogates')
+  if (hasBinaryContent(a.workdir ?? '')) throw new Error('sudo: workdir must be UTF-8 text without NUL bytes or unpaired surrogates')
+  const bounded = (value, fallback, maximum, name) => {
+    const result = value ?? fallback
+    if (!Number.isSafeInteger(result) || result < 1 || result > maximum) throw new Error(`sudo: ${name} must be an integer between 1 and ${maximum}`)
+    return result
+  }
+  return {
+    command: a.command,
+    workdir: a.workdir,
+    timeoutMs: bounded(a.timeoutMs, 300_000, 600_000, 'timeoutMs'),
+    maxStdout: bounded(a.max_stdout, 32 * 1024, 512 * 1024, 'max_stdout'),
+    maxStderr: bounded(a.max_stderr, 8 * 1024, 64 * 1024, 'max_stderr'),
+  }
+}
+
 export function makeSudoTool(target, cwd = target.root) {
   return defTextTool({
     name: 'sudo',
@@ -27,21 +46,12 @@ export function makeSudoTool(target, cwd = target.root) {
       },
       required: ['command'],
     },
-    async execute(args, exec) {
-      const a = checkArgs('sudo', args, { command: 'string', workdir: '?string', timeoutMs: '?integer', max_stdout: '?integer', max_stderr: '?integer' })
-      if (hasBinaryContent(a.command)) throw new Error('sudo: command must be UTF-8 text without NUL bytes or unpaired surrogates')
-      if (hasBinaryContent(a.workdir ?? '')) throw new Error('sudo: workdir must be UTF-8 text without NUL bytes or unpaired surrogates')
-      const bounded = (value, fallback, maximum, name) => {
-        const result = value ?? fallback
-        if (!Number.isSafeInteger(result) || result < 1 || result > maximum) throw new Error(`sudo: ${name} must be an integer between 1 and ${maximum}`)
-        return result
-      }
-      const timeoutMs = bounded(a.timeoutMs, 300_000, 600_000, 'timeoutMs')
-      const maxStdout = bounded(a.max_stdout, 32 * 1024, 512 * 1024, 'max_stdout')
-      const maxStderr = bounded(a.max_stderr, 8 * 1024, 64 * 1024, 'max_stderr')
-      const dir = resolveRemote(a.workdir ?? '.', cwd)
+    validate: validateSudoArgs,
+    async execute(args, exec, resultOf) {
+      const { command, workdir, timeoutMs, maxStdout, maxStderr } = validateSudoArgs(args)
+      const dir = resolveRemote(workdir ?? '.', cwd)
       const result = await runSudoCommand(target, {
-        command: a.command,
+        command,
         workdir: dir,
         timeoutMs,
         maxStdout,
@@ -55,7 +65,9 @@ export function makeSudoTool(target, cwd = target.root) {
       if (result.stdoutTruncated) output = '[stdout truncated; showing the tail]\n' + output
       if (result.stderr) output += `\n[stderr${result.stderrTruncated ? ' truncated; showing the tail' : ''}]\n${result.stderr}`
       if (result.timedOut) output += '\n[command timed out; the remote command may still be running]'
-      return `${output}\n[exit code: ${result.code ?? 'unknown'}]`
+      const text = `${output}\n[exit code: ${result.code ?? 'unknown'}]`
+      if ((result.code !== 0 || result.timedOut) && resultOf) return resultOf(text, { isError: true })
+      return text
     },
   })
 }

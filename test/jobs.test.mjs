@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, readFile, rm, writeFile, mkdir, stat, utimes } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile, mkdir, stat, utimes, symlink } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -89,6 +89,44 @@ test('an unknown job id reports a clear error for output and kill', linux, async
       proc.child.stdin.end(JSON.stringify({ job_id: randomUUID(), action }))
       await assert.rejects(proc, /No job found with this ID on this remote host/)
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('job records reject symlinks, non-directories and FIFO logs without blocking', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-path-safety-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
+  const call = async (job_id, action = 'output') => {
+    const proc = exec('python3', [script], { env, timeout: 3000 })
+    proc.child.stdin.end(JSON.stringify({ job_id, action }))
+    return proc
+  }
+  const root = join(dir, 'jobs')
+  const jobId = randomUUID()
+  try {
+    await mkdir(root, { recursive: true })
+    const outside = join(dir, 'outside')
+    await writeFile(outside, 'outside')
+    await symlink(outside, join(root, jobId))
+    for (const action of ['output', 'kill', 'start']) {
+      const request = action === 'start' ? { job_id: jobId, action, workdir: dir, command: 'true' } : { job_id: jobId, action }
+      const proc = exec('python3', [script], { env, timeout: 3000 })
+      proc.child.stdin.end(JSON.stringify(request))
+      await assert.rejects(proc, /Refusing a symlink job directory/)
+    }
+    await rm(join(root, jobId))
+    await writeFile(join(root, jobId), 'not a directory')
+    await assert.rejects(call(jobId), /Refusing a non-directory job record/)
+    await rm(join(root, jobId))
+    await mkdir(join(root, jobId))
+    await writeFile(join(root, jobId, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 3 }))
+    await symlink(outside, join(root, jobId, 'out'))
+    await assert.rejects(call(jobId), /symbolic link|Too many levels/)
+    await rm(join(root, jobId, 'out'))
+    await exec('mkfifo', [join(root, jobId, 'out')])
+    await assert.rejects(call(jobId), /Refusing a non-regular job log/)
+    assert.equal(await readFile(outside, 'utf8'), 'outside')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -700,6 +738,133 @@ test('the background helper ignores PYTHONPATH module shadowing', { skip: proces
     if (previousJobs === undefined) delete process.env.REMOTE_SSH_JOB_DIR
     else process.env.REMOTE_SSH_JOB_DIR = previousJobs
     await ssh.cleanup()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('invalid wait_ms or result_limit is rejected before creating a job directory or running command', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-validate-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
+  const marker = join(dir, 'ran')
+  try {
+    for (const bad of [{ wait_ms: -1 }, { wait_ms: 600001 }, { result_limit: 3 }, { result_limit: 65537 }]) {
+      const id = randomUUID()
+      const proc = exec('python3', [script], { env, timeout: 5000 })
+      proc.child.stdin.end(JSON.stringify({ action: 'start', job_id: id, workdir: dir, command: `touch ${shq(marker)}`, ...bad }))
+      await assert.rejects(proc, /Invalid/)
+      await assert.rejects(stat(join(env.REMOTE_SSH_JOB_DIR, id)), { code: 'ENOENT' })
+    }
+    await assert.rejects(stat(marker), { code: 'ENOENT' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('invalid workdir surfaces OS error detail and cleans up the job directory', linux, async () => fixture(async ({ dir, env, invoke, job_id }) => {
+  const missing = join(dir, 'does-not-exist')
+  await assert.rejects(
+    invoke({ action: 'start', job_id, workdir: missing, command: 'true' }),
+    /No such file|worker_error|failed to initialize/i,
+  )
+  await assert.rejects(stat(join(env.REMOTE_SSH_JOB_DIR, job_id)), { code: 'ENOENT' })
+}))
+
+test('duplicate job_id is reported even when total output budget is exhausted and reservation.json prevents overcommit', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-reserve-'))
+  const env = {
+    ...process.env,
+    REMOTE_SSH_JOB_DIR: join(dir, 'jobs'),
+    REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES: '65536',
+    REMOTE_SSH_JOB_TOTAL_OUTPUT_LIMIT_BYTES: '65536',
+  }
+  const existingId = randomUUID()
+  const call = async request => {
+    const proc = exec('python3', [script], { env, timeout: 10000 })
+    proc.child.stdin.end(JSON.stringify(request))
+    return JSON.parse((await proc).stdout)
+  }
+  try {
+    // Pending reservation (before state.json is written) still counts against total budget.
+    await mkdir(join(env.REMOTE_SSH_JOB_DIR, existingId), { recursive: true })
+    await writeFile(join(env.REMOTE_SSH_JOB_DIR, existingId, 'reservation.json'), JSON.stringify({ bytes: 65536 }))
+    await assert.rejects(
+      call({ action: 'start', job_id: randomUUID(), workdir: dir, command: 'true' }),
+      /budget exhausted/,
+    )
+    // Duplicate job_id must still be diagnosed as existing rather than budget exhausted.
+    await assert.rejects(
+      call({ action: 'start', job_id: existingId, workdir: dir, command: 'true' }),
+      /__REMOTE_SSH_JOB_EXISTS__/,
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('kill on an already-done job whose worker is still exiting keeps completed status', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-done-kill-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
+  const job_id = randomUUID()
+  const job = join(env.REMOTE_SSH_JOB_DIR, job_id)
+  const raw = await readFile('/proc/self/stat', 'utf8')
+  const stamp = raw.slice(raw.lastIndexOf(')') + 2).split(' ')[19]
+  try {
+    await mkdir(job, { recursive: true })
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: process.pid, stamp, version: 4 }))
+    await writeFile(join(job, 'exit'), '0')
+    await writeFile(join(job, 'done'), '')
+    await writeFile(join(job, 'out'), 'ok')
+    const proc = exec('python3', [script], { env, timeout: 5000 })
+    proc.child.stdin.end(JSON.stringify({ action: 'kill', job_id }))
+    const res = JSON.parse((await proc).stdout)
+    assert.equal(res.status, 'completed')
+    await assert.rejects(stat(join(job, 'killed')), { code: 'ENOENT' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('output on a lost job with no out file still reports worker_missing and warning', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-lost-noout-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
+  const job_id = randomUUID()
+  const job = join(env.REMOTE_SSH_JOB_DIR, job_id)
+  try {
+    await mkdir(job, { recursive: true })
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
+    const proc = exec('python3', [script], { env, timeout: 5000 })
+    proc.child.stdin.end(JSON.stringify({ action: 'output', job_id }))
+    const res = JSON.parse((await proc).stdout)
+    assert.equal(res.status, 'lost')
+    assert.equal(res.worker_missing, true)
+    assert.match(res.warning, /descendants may still be running/)
+    assert.equal(res.output, '')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('output exceeding the limit after kill was requested still records output_limit_exceeded', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-kill-overflow-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs'), REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES: '65536' }
+  const job_id = randomUUID()
+  const ready = join(dir, 'ready')
+  const call = async (action, extra = {}) => {
+    const proc = exec('python3', [script], { env, timeout: 15000 })
+    proc.child.stdin.end(JSON.stringify({ action, job_id, ...extra }))
+    return JSON.parse((await proc).stdout)
+  }
+  try {
+    const command = `trap 'head -c 70000 /dev/zero | tr "\\0" B; sleep 30' TERM; touch ${shq(ready)}; sleep 30`
+    await call('start', { command, workdir: dir })
+    await until(() => stat(ready).then(() => true, () => false))
+    const killed = await call('kill')
+    assert.equal(killed.status, 'killed')
+    assert.equal(killed.output_limit_exceeded, true)
+    assert.equal(killed.stop_reason, 'output_limit_exceeded')
+    assert.equal((await stat(join(env.REMOTE_SSH_JOB_DIR, job_id, 'out'))).size, 65536)
+  } finally {
+    await call('kill').catch(() => {})
     await rm(dir, { recursive: true, force: true })
   }
 })

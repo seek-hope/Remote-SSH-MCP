@@ -125,10 +125,25 @@ async function verifyTarget(target, create, signal) {
 
 export async function manageTargets(input, storeFile, signal) {
   const args = manageSchema.parse(input)
-  if (args.action === 'list') return { targets: await readTargetStoreStrict(storeFile), storeFile }
-  if (args.action !== 'add' && !args.target) throw new Error('target is required for this action.')
-  if (args.action === 'add' && (args.ssh === undefined || args.root === undefined)) {
-    throw new Error('add requires "ssh" and "root".')
+  const extraKeys = (...allowed) => Object.keys(args).filter(key => args[key] !== undefined && !allowed.includes(key))
+  if (args.action === 'list') {
+    if (extraKeys('action').length > 0) throw new Error('list accepts no other fields.')
+    return { targets: await readTargetStoreStrict(storeFile), storeFile }
+  }
+  if (args.action === 'add') {
+    if (args.target !== undefined) throw new Error('add does not accept "target"; use "name" to name the new target.')
+    if (args.ssh === undefined || args.root === undefined) {
+      throw new Error('add requires "ssh" and "root".')
+    }
+  } else {
+    if (!args.target) throw new Error('target is required for this action.')
+    if (args.action === 'update') {
+      if (!['name', 'ssh', 'port', 'root', 'controlPersist', 'create'].some(key => args[key] !== undefined)) {
+        throw new Error('update requires at least one field to change.')
+      }
+    } else if (extraKeys('action', 'target').length > 0) {
+      throw new Error(`${args.action} accepts only "target".`)
+    }
   }
   if (['connect', 'disconnect', 'status'].includes(args.action)) {
     const target = await findTarget(storeFile, args.target)
@@ -142,7 +157,8 @@ export async function manageTargets(input, storeFile, signal) {
     // cached sudo password before attempting to close, so a thrown error (for
     // example an unwritable control directory) cannot leave it cached.
     if (args.action === 'disconnect') clearCachedSudoPassword(sudoCacheKey(target))
-    const result = await sshControl(target, args.action === 'status' ? 'check' : 'exit', 20_000, { fresh: args.action === 'status' })
+    const result = await sshControl(target, args.action === 'status' ? 'check' : 'exit', 20_000, { fresh: args.action === 'status', signal })
+    if (result.aborted || signal?.aborted) throw new Error('aborted')
     if (args.action === 'disconnect' && result.code !== 0 && !/No such file|Connection refused/i.test(result.stderr)) throw new Error(result.stderr || 'Failed to disconnect.')
     return { target: target.name, connected: args.action === 'status' && result.code === 0, detail: (result.stderr || result.stdout).trim() }
   }

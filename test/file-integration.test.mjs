@@ -81,6 +81,10 @@ test('remote writes preserve user xattrs and refuse hard-linked files', async ()
     assert.equal(get.status, 0, get.stderr)
     assert.equal(get.stdout.trim(), 'preserve')
 
+    await chmod(file, 0o6755)
+    await write.execute({ file_path: file, content: 'non-privileged replacement' }, {})
+    assert.equal((await stat(file)).mode & 0o7777, 0o0755, 'ordinary bits survive; setuid/setgid do not')
+
     const hard = join(dir, 'hard-linked.txt')
     const source = join(dir, 'hard-source.txt')
     await writeFile(source, 'source')
@@ -122,5 +126,47 @@ test('remote writes fail closed if preserving existing permissions fails', async
     assert.match(result.stderr, /permission-copy failed/)
     assert.equal(await readFile(file, 'utf8'), 'original')
     assert.ok(!(await readdir(dir)).some(name => name.startsWith('.remote-ssh-tmp-')))
+  })
+})
+
+test('remote writes tolerate filesystems without xattr support and strip security.capability', async () => {
+  await withLocalSsh(async (dir) => {
+    const helper = await readFile(new URL('../src/files.py', import.meta.url), 'utf8')
+    const file = join(dir, 'no-xattr.txt')
+    await writeFile(file, 'old', { mode: 0o640 })
+    const noXattr = `import errno, os\ndef unsupported(path):\n    raise OSError(errno.ENOTSUP, 'Operation not supported')\nos.listxattr = unsupported\n`
+    const r1 = spawnSync('python3', ['-c', noXattr + helper, 'write', file, '3', '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae'], {
+      input: 'foo', encoding: 'utf8', timeout: 5000,
+    })
+    assert.equal(r1.status, 0, r1.stderr)
+    assert.equal(await readFile(file, 'utf8'), 'foo')
+    assert.equal((await stat(file)).mode & 0o777, 0o640)
+
+    const capFile = join(dir, 'cap.txt')
+    await writeFile(capFile, 'old')
+    const capLog = join(dir, 'xattrs.json')
+    const stripCap = `import json, os\nreal_replace = os.replace\nset_calls = []\nos.listxattr = lambda p: ['security.capability', 'user.keep']\ndef fake_get(p, name):\n    if isinstance(p, str): return b'cap-bytes' if name == 'security.capability' else b'kept'\n    raise OSError('missing')\ndef fake_set(fd, name, val):\n    set_calls.append([name, val.decode()])\ndef fake_replace(src, dst):\n    open(${JSON.stringify(capLog)}, 'w').write(json.dumps(set_calls))\n    real_replace(src, dst)\nos.getxattr = fake_get\nos.setxattr = fake_set\nos.replace = fake_replace\n`
+    const r2 = spawnSync('python3', ['-c', stripCap + helper, 'write', capFile, '3', '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae'], {
+      input: 'foo', encoding: 'utf8', timeout: 5000,
+    })
+    assert.equal(r2.status, 0, r2.stderr)
+    assert.deepEqual(JSON.parse(await readFile(capLog, 'utf8')), [['user.keep', 'kept']])
+  })
+})
+
+test('remote writes compare existing ownership against the temporary file actual uid/gid', async () => {
+  await withLocalSsh(async (dir) => {
+    const helper = await readFile(new URL('../src/files.py', import.meta.url), 'utf8')
+    const file = join(dir, 'setgid-target.txt')
+    await writeFile(file, 'old')
+    const chownLog = join(dir, 'chown.json')
+    // Simulate a setgid parent directory giving the temp file a different st_gid
+    // than os.getegid(), while existing.st_gid === os.getegid().
+    const injection = `import json, os\nreal_fstat = os.fstat\nreal_replace = os.replace\nchown_calls = []\ndef fake_fstat(fd):\n    st = real_fstat(fd)\n    class Wrap:\n        def __getattr__(self, k): return getattr(st, k)\n    w = Wrap()\n    w.st_gid = st.st_gid + 1\n    return w\ndef fake_fchown(fd, uid, gid):\n    chown_calls.append([uid, gid])\ndef fake_replace(src, dst):\n    open(${JSON.stringify(chownLog)}, 'w').write(json.dumps(chown_calls))\n    real_replace(src, dst)\nos.fstat = fake_fstat\nos.fchown = fake_fchown\nos.replace = fake_replace\n`
+    const result = spawnSync('python3', ['-c', injection + helper, 'write', file, '3', '2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae'], {
+      input: 'foo', encoding: 'utf8', timeout: 5000,
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(JSON.parse(await readFile(chownLog, 'utf8')).length, 1)
   })
 })

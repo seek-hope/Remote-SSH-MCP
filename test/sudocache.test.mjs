@@ -140,3 +140,18 @@ test('different resolved identities use separate slots and do not drop each othe
   clearCachedSudoPassword(key)
   assert.equal(sudoCacheSize(), 0, 'a destination clear drops every identity slot')
 })
+
+test('setCachedSudoPassword sweeps expired slots before evicting live entries at capacity', () => {
+  clearAllSudoPasswords()
+  for (let i = 0; i < 31; i++) setCachedSudoPassword(`live-${i}`, Buffer.from(`l${i}`), 10_000, 1000)
+  setCachedSudoPassword('expired-slot', Buffer.from('old'), 500, 1000)
+  assert.equal(sudoCacheSize(), 32)
+  setCachedSudoPassword('fresh-slot', Buffer.from('new'), 10_000, 2000)
+  assert.equal(sudoCacheSize(), 32)
+  assert.equal(getCachedSudoPassword('expired-slot', 2000), undefined)
+  for (let i = 0; i < 31; i++) {
+    assert.equal(getCachedSudoPassword(`live-${i}`, 2000)?.toString(), `l${i}`)
+  }
+  assert.equal(getCachedSudoPassword('fresh-slot', 2000)?.toString(), 'new')
+  clearAllSudoPasswords()
+})

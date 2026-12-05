@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises'
-import { createServer as listen } from 'node:net'
+import { createServer as listen, createServer as createSocket } from 'node:net'
 import { userInfo } from 'node:os'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -104,7 +104,26 @@ test('a real loopback OpenSSH master supports the complete text coding workflow'
       return result.content[0].text
     }
     await call('ssh_target', { action: 'add', name: 'loopback', ssh: 'remote-ssh-loopback-test', root: workspace })
+    await call('ssh_target', { action: 'disconnect', target: 'loopback' })
+    // Reproduce a crashed MCP: OpenSSH checks refuse a real but unowned socket.
+    // A stale husk must not make subsequent authentication disable multiplexing.
+    const resolved = await exec('ssh', ['-F', join(home, '.ssh', 'config'), '-o', `ControlPath=${control}/%C`, '-G', 'remote-ssh-loopback-test'])
+    const socketPath = resolved.stdout.match(/^controlpath (.+)$/m)?.[1]
+    assert.ok(socketPath?.startsWith(`${control}/`), resolved.stdout)
+    const leaveStaleSocket = async () => {
+      const controlSocket = createSocket()
+      await new Promise((resolve, reject) => controlSocket.listen(socketPath, resolve).once('error', reject))
+      await new Promise(resolve => controlSocket.close(resolve))
+    }
+    await leaveStaleSocket()
+    const recovery = JSON.parse(await call('ssh_target', { action: 'connect', target: 'loopback' }))
+    assert.equal(recovery.connected, true, `recovered from ${socketPath}`)
+    assert.equal(JSON.parse(await call('ssh_target', { action: 'status', target: 'loopback' })).connected, true)
     await call('write', { file_path: 'hello.txt', content: 'hello\nold\n' })
+    await call('ssh_target', { action: 'disconnect', target: 'loopback' })
+    await leaveStaleSocket()
+    await call('read', { file_path: 'hello.txt' })
+    assert.equal(JSON.parse(await call('ssh_target', { action: 'status', target: 'loopback' })).connected, true, 'the ordinary ControlMaster=auto path recovers too')
     await call('edit', { file_path: 'hello.txt', old_string: 'old', new_string: 'world' })
     assert.match(await call('read', { file_path: 'hello.txt' }), /2\tworld/)
     assert.equal(await readFile(join(workspace, 'hello.txt'), 'utf8'), 'hello\nworld\n')

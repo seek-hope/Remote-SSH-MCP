@@ -5,7 +5,7 @@ const DEFAULT_CONTROL_PERSIST_SECONDS = 43_200
 const MAX_CONTROL_PERSIST_SECONDS = 31_536_000
 
 /** True when the string contains a UTF-16 surrogate that has no pair. */
-function hasUnpairedSurrogate(text) {
+export function hasUnpairedSurrogate(text) {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i)
     if (code >= 0xd800 && code <= 0xdbff) {
@@ -18,6 +18,8 @@ function hasUnpairedSurrogate(text) {
   }
   return false
 }
+
+const SSH_DEST_RE = /^[^-\s\x00][^\s\x00]*$/
 
 export const targetFields = {
   name: z.string().trim().min(1)
@@ -41,11 +43,19 @@ const targetSchema = z.strictObject(targetFields).transform(entry => {
   if (port === null) port = undefined
   const inline = ssh.match(/^([^:]+|.*\]):(\d+)$/u)
   if (inline) {
+    const inlinePort = Number(inline[2])
+    targetFields.port.parse(inlinePort)
+    if (port !== undefined && port !== inlinePort) {
+      throw new Error('Conflicting SSH port: inline port in ssh does not match port.')
+    }
     ssh = inline[1]
-    port ??= Number(inline[2])
+    port ??= inlinePort
   }
-  // OpenSSH accepts bare IPv6; brackets only disambiguate the inline port.
-  ssh = ssh.replace(/^(.*@)?\[([^\]]+)\]$/, '$1$2')
+  // OpenSSH accepts bare IPv6; brackets only disambiguate IPv6 + inline port.
+  ssh = ssh.replace(/^(.*@)?\[([0-9a-fA-F:.]+(?:%[^\s\x00\]]+)?)\]$/u, '$1$2')
+  if (!SSH_DEST_RE.test(ssh) || ssh.startsWith('@') || ssh.endsWith('@') || /[\[\]]/.test(ssh) || hasUnpairedSurrogate(ssh)) {
+    throw new Error('Expected an SSH alias or user@host, not an option.')
+  }
   if (port !== undefined) targetFields.port.parse(port)
   return { ...entry, ssh, port, name: entry.name ?? ssh, root: posix.normalize(entry.root).replace(/\/$/, '') || '/', controlPersist: entry.controlPersist === null ? 0 : entry.controlPersist }
 })
@@ -67,7 +77,9 @@ export function effectiveControlPersist(target) {
 }
 
 export function resolveRemote(path, cwd) {
-  if (typeof path !== 'string' || !path || path.includes('\0')) throw new Error('Path must be a non-empty string without NUL.')
+  if (typeof path !== 'string' || !path || path.includes('\0') || hasUnpairedSurrogate(path)) {
+    throw new Error('Path must be a non-empty UTF-8 string without NUL or unpaired surrogates.')
+  }
   return posix.resolve(cwd, path)
 }
 

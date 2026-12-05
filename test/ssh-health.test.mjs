@@ -110,3 +110,18 @@ test('the health hint expires and explicit disconnect invalidates it', async () 
   await ensureControlMaster(target, { interactive: false })
   assert.equal(await checks(), 3, 'disconnect forces a fresh outer check; the socket lock may reuse that proof')
 }))
+
+test('concurrent healthy sshExec calls retain the health hint until a transport error occurs', async () => fixture(async ({ dir, target, checks }) => {
+  await Promise.all([
+    sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }),
+    sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }),
+  ])
+  assert.equal((await ensureControlMaster(target, { interactive: false })).mode, 'reused')
+  assert.equal(await checks(), 0, 'concurrent healthy calls preserve the warm health hint')
+
+  await writeFile(join(dir, 'transport-error'), '')
+  await writeFile(join(dir, 'broken'), '')
+  await assert.rejects(sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }), /Connection closed/)
+  await ensureControlMaster(target, { interactive: false })
+  assert.ok(await checks() >= 1, 'transport failure invalidates the health hint')
+}))

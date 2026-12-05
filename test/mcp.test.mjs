@@ -213,7 +213,8 @@ test('MCP exposes authentication, timeout and job safety guidance in tool metada
     { action: 'output', command: 'true', job_id: '123e4567-e89b-12d3-a456-426614174000' },
     { action: 'start', command: 'true', timeoutMs: 1 },
     { action: 'kill', job_id: '../../bad' },
-    { command: 'true', job_id: '123e4567-e89b-12d3-a456-426614174000' },
+    { command: 'true', job_id: 'not-a-uuid' },
+    { command: 'cat', stdin: 'x'.repeat(4 * 1024 * 1024 + 1) },
   ]) assert.equal((await call('bash', args)).isError, true)
   assert.equal(await readFile(log, 'utf8').catch(() => ''), beforeInvalid, 'invalid actions do not contact SSH')
 }))
@@ -254,6 +255,17 @@ test('background jobs preserve final output, paginate, survive a client restart 
   assert.equal((await call('bash', { target: 'jobs', action: 'kill', job_id: '../../something' })).isError, true)
 }))
 
+test('a caller-supplied job id recovers a lost response without rerunning an existing job', async () => fixture(async ({ dir, call, json }) => {
+  await json('ssh_target', { action: 'add', name: 'recoverable', ssh: 'recoverable-host', root: dir, controlPersist: 0 })
+  const recoverableId = '123e4567-e89b-42d3-a456-426614174000'
+  const recoverable = await json('bash', { target: 'recoverable', action: 'start', job_id: recoverableId, command: 'printf recoverable' })
+  assert.equal(recoverable.job_id, recoverableId)
+  const duplicate = await call('bash', { target: 'recoverable', action: 'start', job_id: recoverableId, command: 'printf must-not-run' })
+  assert.equal(duplicate.isError, true, JSON.stringify(duplicate))
+  assert.match(duplicate.content[0].text, /already exists.*No new command was started/)
+  assert.equal((await json('bash', { target: 'recoverable', action: 'output', job_id: recoverableId, cleanup: true })).output, 'recoverable')
+}))
+
 test('password authentication launches a terminal with standard SSH flags and reuses its master', async () => fixture(async ({ dir, log }) => {
   const terminal = join(dir, 'terminal.cjs')
   await writeFile(terminal, `const { spawnSync } = require('node:child_process'); const fs = require('node:fs'); const command = process.argv.at(-1); fs.writeFileSync(${JSON.stringify(join(dir, 'terminal-command'))}, command); const r = spawnSync('bash', ['-c', command], { stdio: 'ignore' }); process.exit(r.status ?? 1);`)
@@ -268,7 +280,7 @@ test('password authentication launches a terminal with standard SSH flags and re
     const command = await readFile(join(dir, 'terminal-command'), 'utf8')
     assert.match(command, /BatchMode=no/)
     assert.match(command, /StrictHostKeyChecking=ask/)
-    assert.match(command, /'-f' '-N'/)
+    assert.match(command, /-f.*-N/)
     assert.doesNotMatch(command, /ASKPASS|SECRET|password=/)
     const calls = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse)
     assert.equal(calls.filter(c => c.argv.includes('-f')).length, 1)
@@ -398,3 +410,70 @@ test('stdio supports legacy MCP initialization and keeps stdout protocol-only', 
     clearTimeout(deadline)
   }
 })
+
+test('MCP sudo preserves isError and plain text output on nonzero exit', async () => fixture(async ({ dir, call, json }) => {
+  await writeFile(join(dir, 'sudo'), `#!/bin/sh
+for a in "$@"; do if [ "$a" = "-v" ]; then exit 0; fi; done
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+if [ "$1" = "--" ]; then shift; fi
+exec "$@"
+`, { mode: 0o755 })
+  await json('ssh_target', { action: 'add', name: 'rootbox', ssh: 'root-host', root: dir, controlPersist: 0 })
+  const failed = await call('sudo', { target: 'rootbox', command: 'printf partial-out; printf partial-err >&2; exit 42' })
+  assert.equal(failed.isError, true)
+  const text = failed.content[0].text
+  assert.doesNotMatch(text, /^\s*\{/)
+  assert.match(text, /partial-out/)
+  assert.match(text, /partial-err/)
+  assert.match(text, /exit code: 42/)
+}))
+
+test('invalid read, write, edit, and sudo arguments fail pre-flight without contacting SSH', async () => fixture(async ({ dir, call, json, log }) => {
+  await json('ssh_target', { action: 'add', name: 'preflight', ssh: 'preflight-host', root: dir, controlPersist: 0 })
+  const before = await readFile(log, 'utf8').catch(() => '')
+  for (const [tool, args] of [
+    ['read', { target: 'preflight', file_path: 'bad\ud800.txt' }],
+    ['read', { target: 'preflight', file_path: '' }],
+    ['write', { target: 'preflight', file_path: 'bad\ud800.txt', content: 'ok' }],
+    ['write', { target: 'preflight', file_path: 'ok.txt', content: 'bad\ud800' }],
+    ['write', { target: 'preflight', file_path: 'big.txt', content: 'x'.repeat(8 * 1024 * 1024 + 1) }],
+    ['edit', { target: 'preflight', file_path: 'bad\ud800.txt', old_string: 'a', new_string: 'b' }],
+    ['edit', { target: 'preflight', file_path: 'ok.txt', old_string: '', new_string: 'b' }],
+    ['sudo', { target: 'preflight', command: 'echo \ud800' }],
+    ['sudo', { target: 'preflight', command: 'true', workdir: 'bad\ud800' }],
+  ]) {
+    const result = await call(tool, args)
+    assert.equal(result.isError, true, `${tool} ${JSON.stringify(args)} should fail`)
+  }
+  assert.equal(await readFile(log, 'utf8').catch(() => ''), before, 'pre-flight validation never spawns SSH')
+}))
+
+test('target validation blocks bracket option bypasses, malformed user@host, and conflicting ports; ssh_target checks action fields', async () => fixture(async ({ dir, call, json }) => {
+  for (const bad of [
+    { ssh: '[-oProxyCommand=evil]:22', root: '/' },
+    { ssh: '[-foo]', root: '/' },
+    { ssh: 'user@', root: '/' },
+    { ssh: '@host', root: '/' },
+    { ssh: 'host:2200', port: 2222, root: '/' },
+  ]) {
+    assert.throws(() => parseTargets([bad]), `should reject ${JSON.stringify(bad)}`)
+  }
+  const [zone] = parseTargets([{ ssh: 'user@[fe80::1%eth0]:2222', root: '/' }])
+  assert.equal(zone.ssh, 'user@fe80::1%eth0')
+  assert.equal(zone.port, 2222)
+  const [matching] = parseTargets([{ ssh: 'host:2200', port: 2200, root: '/' }])
+  assert.equal(matching.ssh, 'host')
+  assert.equal(matching.port, 2200)
+
+  await json('ssh_target', { action: 'add', name: 'box', ssh: 'box-host', root: dir, controlPersist: 0 })
+  for (const badManage of [
+    { action: 'list', target: 'box' },
+    { action: 'add', target: 'box', ssh: 'h2', root: dir },
+    { action: 'remove', target: 'box', root: dir },
+    { action: 'status', target: 'box', port: 22 },
+    { action: 'update', target: 'box' },
+  ]) {
+    const result = await call('ssh_target', badManage)
+    assert.equal(result.isError, true, `should reject ${JSON.stringify(badManage)}`)
+  }
+}))

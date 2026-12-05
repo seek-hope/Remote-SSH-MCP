@@ -956,11 +956,78 @@ test('add verifies an executable root and creates it umask-safely', async () => 
           },
         )
       } finally {
-        await chmod(readOnlyParent, 0o755)
+    await chmod(readOnlyParent, 0o755)
       }
     }
   } finally {
     await ssh.cleanup()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('aborting a queued same-process withStoreLock caller rejects promptly without disturbing active or next callers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-queued-abort-'))
+  const file = join(dir, 'targets.json')
+  await saveTargetStore(file, [])
+  try {
+    let releaseFirst
+    let markEntered
+    const firstEntered = new Promise(resolve => { markEntered = resolve })
+    const first = withStoreLock(file, async () => {
+      markEntered()
+      await new Promise(r => { releaseFirst = r })
+      return 'first'
+    }, { timeoutMs: 5000, graceMs: 1000, retryMs: 10 })
+    await firstEntered
+    const controller = new AbortController()
+    const started = Date.now()
+    const queued = withStoreLock(file, async () => {
+      throw new Error('aborted caller must not run')
+    }, { signal: controller.signal, timeoutMs: 5000, graceMs: 1000, retryMs: 10 })
+    const third = withStoreLock(file, async () => 'third', { timeoutMs: 5000, graceMs: 1000, retryMs: 10 })
+    controller.abort()
+    await assert.rejects(queued, /aborted/)
+    assert.ok(Date.now() - started < 500, 'aborted queued caller returned immediately')
+    releaseFirst()
+    assert.equal(await first, 'first')
+    assert.equal(await third, 'third')
+    assert.deepEqual(await lockArtifacts(dir), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('saveTargetStore creates missing nested parents with 0700 under a restrictive umask', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'dsh-store-save-umask-'))
+  const file = join(base, 'a', 'b', 'targets.json')
+  const previous = process.umask(0o777)
+  try {
+    await saveTargetStore(file, [{ name: 'h', ssh: 'h', root: '/' }])
+    assert.equal((await stat(join(base, 'a'))).mode & 0o777, 0o700)
+    assert.equal((await stat(join(base, 'a', 'b'))).mode & 0o777, 0o700)
+    assert.equal((await stat(file)).mode & 0o777, 0o600)
+  } finally {
+    process.umask(previous)
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test('a dangling symlink at the recovery gate path is recovered', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-store-symlink-gate-'))
+  const file = join(dir, 'targets.json')
+  const lock = `${file}.lock`
+  const gate = `${file}.lock.recover`
+  const ghost = await deadPid()
+  try {
+    await seedLock(file, { token: 'ghost.stale', pid: ghost }, { ageMs: 60_000 })
+    await symlink(join(dir, 'missing-gate-target'), gate)
+    const old = new Date(Date.now() - 60_000)
+    await lutimes(gate, old, old)
+    const result = await withStoreLock(file, async () => 'ok', { timeoutMs: 3000, graceMs: 1000, retryMs: 10 })
+    assert.equal(result, 'ok')
+    assert.deepEqual(await lockArtifacts(dir), [])
+  } finally {
+    await rm(lock, { recursive: true, force: true }).catch(() => {})
     await rm(dir, { recursive: true, force: true })
   }
 })

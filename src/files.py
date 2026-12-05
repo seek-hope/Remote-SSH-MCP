@@ -1,4 +1,5 @@
 """One-shot remote file operations (Python 3.9+, no installed agent)."""
+import errno
 import hashlib
 import io
 import json
@@ -26,9 +27,11 @@ def atomic_write(path, source, size, digest=None, expected=None):
 
     Symlinks are followed: the target file is replaced and the link stays a
     link. An existing non-regular target (FIFO, device, directory) is refused.
-    New files stay private (0600). Existing permission bits are preserved;
-    failures to preserve them are fatal. This is atomic replacement, not a
-    filesystem lock or a promise of durability across power loss.
+    New files stay private (0600). Existing ordinary permission bits are
+    preserved, but setuid/setgid and file capabilities are cleared on
+    replacement; failures to preserve the remaining metadata are fatal. This
+    is atomic replacement, not a filesystem lock or a promise of durability
+    across power loss.
     """
     path = os.path.realpath(path)
     parent = os.path.dirname(path)
@@ -68,12 +71,21 @@ def atomic_write(path, source, size, digest=None, expected=None):
         raise ValueError('refusing to atomically replace a hard-linked file; use an in-place tool through bash')
     existing_mode = stat.S_IMODE(existing.st_mode) if existing is not None else None
     xattrs = []
-    if existing is not None:
+    if existing is not None and hasattr(os, 'listxattr'):
         try:
-            for name in os.listxattr(path):
-                xattrs.append((name, os.getxattr(path, name)))
+            names = os.listxattr(path)
         except OSError as error:
-            raise ValueError('cannot inspect existing file metadata: %s' % error) from None
+            if error.errno not in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS):
+                raise ValueError('cannot inspect existing file metadata: %s' % error) from None
+            names = []
+        for name in names:
+            # Do not preserve privilege-granting file capabilities on modified content.
+            if name == 'security.capability':
+                continue
+            try:
+                xattrs.append((name, os.getxattr(path, name)))
+            except OSError as error:
+                raise ValueError('cannot inspect existing file metadata: %s' % error) from None
     fd, tmp = tempfile.mkstemp(prefix='.remote-ssh-tmp-', dir=parent)
     try:
         with os.fdopen(fd, 'wb') as output:
@@ -95,12 +107,15 @@ def atomic_write(path, source, size, digest=None, expected=None):
             if received != size or (digest is not None and checksum.hexdigest() != digest):
                 raise ValueError('upload integrity check failed: byte count or SHA-256 differs')
             if existing_mode is not None:
-                if (existing.st_uid, existing.st_gid) != (os.geteuid(), os.getegid()):
+                tmp_stat = os.fstat(output.fileno())
+                if (existing.st_uid, existing.st_gid) != (tmp_stat.st_uid, tmp_stat.st_gid):
                     try:
                         os.fchown(output.fileno(), existing.st_uid, existing.st_gid)
                     except OSError as error:
                         raise ValueError('cannot preserve file owner/group: %s' % error) from None
-                os.fchmod(output.fileno(), existing_mode)
+                # An atomic replacement must not preserve privilege-changing
+                # bits on modified content; retain all ordinary mode bits.
+                os.fchmod(output.fileno(), existing_mode & ~(stat.S_ISUID | stat.S_ISGID))
                 for name, value in xattrs:
                     # A same-directory temporary file often inherits the same
                     # SELinux/default label; only copy when the value differs,

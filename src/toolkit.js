@@ -34,6 +34,6 @@ export function checkArgs(toolName, args, spec) {
 }
 
 /** Build the tool definition consumed by the MCP adapter in server.js. */
-export function defTextTool({ name, description, parameters, execute }) {
-  return { name, description, parameters, execute }
+export function defTextTool({ name, description, parameters, validate, execute }) {
+  return { name, description, parameters, validate, execute }
 }

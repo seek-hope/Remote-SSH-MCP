@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFile, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildConnectCommand, ensureControlMaster, openConnectTerminal, resolveSshIdentity, sshExec, sshRun, sshSpawn } from '../src/ssh.js'
+import { buildConnectCommand, ensureControlMaster, openConnectTerminal, resolveSshIdentity, runInTerminal, sshExec, sshRun, sshSpawn, waitForMaster } from '../src/ssh.js'
 import { setCachedSudoPassword, sudoCacheKey, sudoCacheSize } from '../src/sudocache.js'
 import { installFakeSsh } from './helpers.mjs'
 
@@ -177,10 +178,78 @@ test('Linux terminal detection tries the next launcher after an immediate failur
     assert.equal(result.ok, true, JSON.stringify(result))
     assert.equal(result.terminal, 'konsole')
     assert.equal(await readFile(marker, 'utf8'), 'ok')
+    await result.cleanup()
   } finally {
     for (const [key, value] of Object.entries(before)) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
+    }
+    await fake.cleanup()
+  }
+})
+
+test('a non-socket ControlPath is refused without removing user data', async () => {
+  const fake = await installFakeSsh()
+  const before = {
+    control: process.env.REMOTE_SSH_CONTROL_DIR,
+    path: process.env.FAKE_SSH_CONTROL_PATH,
+    mode: process.env.FAKE_SSH_G_MODE,
+    match: process.env.FAKE_SSH_FAIL_MATCH,
+    exit: process.env.FAKE_SSH_FAIL_EXIT,
+    stderr: process.env.FAKE_SSH_FAIL_STDERR,
+  }
+  const occupied = join(fake.dir, 'occupied')
+  await writeFile(occupied, 'keep')
+  process.env.REMOTE_SSH_CONTROL_DIR = join(fake.dir, 'control')
+  process.env.FAKE_SSH_CONTROL_PATH = occupied
+  process.env.FAKE_SSH_G_MODE = 'controlpath-ok'
+  process.env.FAKE_SSH_FAIL_MATCH = '-O'
+  process.env.FAKE_SSH_FAIL_EXIT = '255'
+  process.env.FAKE_SSH_FAIL_STDERR = `Control socket connect(${occupied}): Connection refused\n`
+  try {
+    const result = await ensureControlMaster({ name: 'occupied', ssh: 'occupied', root: '/' }, { interactive: false })
+    assert.equal(result.ok, false)
+    assert.match(result.error, /not a Unix socket/)
+    assert.equal(await readFile(occupied, 'utf8'), 'keep')
+  } finally {
+    for (const [key, value] of Object.entries(before)) {
+      const name = { control: 'REMOTE_SSH_CONTROL_DIR', path: 'FAKE_SSH_CONTROL_PATH', mode: 'FAKE_SSH_G_MODE', match: 'FAKE_SSH_FAIL_MATCH', exit: 'FAKE_SSH_FAIL_EXIT', stderr: 'FAKE_SSH_FAIL_STDERR' }[key]
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    await fake.cleanup()
+  }
+})
+
+test('an authentication command that fails without a master fails promptly and cleans its status', async () => {
+  const fake = await installFakeSsh()
+  const before = {
+    terminal: process.env.REMOTE_SSH_TERMINAL,
+    control: process.env.REMOTE_SSH_CONTROL_DIR,
+    timeout: process.env.REMOTE_SSH_CONNECT_TIMEOUT_MS,
+  }
+  const launcher = join(fake.dir, 'terminal.cjs')
+  await writeFile(launcher, `const { spawn } = require('node:child_process'); spawn('sh', ['-c', process.argv.at(-1)], { stdio: 'ignore' }).on('close', () => setTimeout(() => process.exit(0), 200))`)
+  process.env.REMOTE_SSH_TERMINAL = `"${process.execPath}" "${launcher}"`
+  process.env.REMOTE_SSH_CONTROL_DIR = join(fake.dir, 'control')
+  process.env.REMOTE_SSH_CONNECT_TIMEOUT_MS = '10000'
+  process.env.FAKE_SSH_G_MODE = 'controlpath-ok'
+  process.env.FAKE_SSH_FAIL_MATCH = '-f'
+  process.env.FAKE_SSH_FAIL_EXIT = '255'
+  process.env.FAKE_SSH_EXIT = '255'
+  process.env.FAKE_SSH_FAIL_STDERR = 'Permission denied (publickey,password).\n'
+  process.env.FAKE_SSH_STDERR = 'Permission denied (publickey,password).\n'
+  try {
+    const result = await ensureControlMaster({ name: 'terminal-failure', ssh: 'terminal-failure', root: '/' })
+    assert.equal(result.ok, false, JSON.stringify(result))
+    assert.equal(result.mode, 'terminal-failed', JSON.stringify(result))
+    assert.match(result.error, /before creating a ControlMaster/)
+    assert.doesNotMatch(result.error, /Type the password/)
+  } finally {
+    for (const [key, value] of Object.entries(before)) {
+      const name = { terminal: 'REMOTE_SSH_TERMINAL', control: 'REMOTE_SSH_CONTROL_DIR', timeout: 'REMOTE_SSH_CONNECT_TIMEOUT_MS' }[key]
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
     }
     await fake.cleanup()
   }
@@ -331,6 +400,90 @@ test('a selective -O failure does not match a path that merely contains -O', asy
       if (value === undefined) delete process.env[name]
       else process.env[name] = value
     }
+    await fake.cleanup()
+  }
+})
+
+test('waitForMaster ignores empty exit files and honors a master established alongside exit 0', async () => {
+  const fake = await installFakeSsh()
+  const dir = await mkdtemp(join(tmpdir(), 'remote-ssh-wait-race-'))
+  const control = join(dir, 'control')
+  const exitFile = join(dir, 'exit')
+  const flagFile = join(dir, 'master-ready')
+  const before = { control: process.env.REMOTE_SSH_CONTROL_DIR }
+  process.env.REMOTE_SSH_CONTROL_DIR = control
+  await writeFile(join(fake.dir, 'ssh'), `#!${process.execPath}
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('-O')) {
+  const countFile = ${JSON.stringify(join(dir, 'checks'))}
+  const n = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) : 0) + 1
+  fs.writeFileSync(countFile, String(n))
+  if (n >= 2 && fs.existsSync(${JSON.stringify(flagFile)})) {
+    console.log('Master running')
+    process.exit(0)
+  }
+  process.exit(255)
+}
+process.exit(0)
+`, { mode: 0o755 })
+  try {
+    // 0-byte file must NOT parse as Number("") === 0.
+    await writeFile(exitFile, '')
+    const timedOut = await waitForMaster({ name: 'h', ssh: 'h' }, { timeoutMs: 80, intervalMs: 20, exitFile })
+    assert.equal(timedOut.ok, false)
+    assert.equal(timedOut.exitCode, undefined)
+
+    await writeFile(join(dir, 'checks'), '0')
+    await writeFile(flagFile, '')
+    await writeFile(exitFile, '0\n')
+    const raced = await waitForMaster({ name: 'h', ssh: 'h' }, { timeoutMs: 1000, intervalMs: 20, exitFile })
+    assert.equal(raced.ok, true, JSON.stringify(raced))
+  } finally {
+    if (before.control === undefined) delete process.env.REMOTE_SSH_CONTROL_DIR
+    else process.env.REMOTE_SSH_CONTROL_DIR = before.control
+    await rm(dir, { recursive: true, force: true })
+    await fake.cleanup()
+  }
+})
+
+test('REMOTE_SSH_TERMINAL preserves empty quoted args and escaped spaces', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-ssh-term-words-'))
+  const launcher = join(dir, 'term.cjs')
+  const out = join(dir, 'argv.json')
+  const previous = process.env.REMOTE_SSH_TERMINAL
+  await writeFile(launcher, `require('node:fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.argv.slice(2)))`)
+  process.env.REMOTE_SSH_TERMINAL = `${JSON.stringify(process.execPath)} ${JSON.stringify(launcher)} "" arg\\ 1`
+  try {
+    const opened = await runInTerminal('true')
+    assert.equal(opened.ok, true, JSON.stringify(opened))
+    assert.deepEqual(JSON.parse(await readFile(out, 'utf8')), ['', 'arg 1', 'true'])
+  } finally {
+    if (previous === undefined) delete process.env.REMOTE_SSH_TERMINAL
+    else process.env.REMOTE_SSH_TERMINAL = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('commands starting with - execute through eval -- without option errors', async () => {
+  const fake = await installFakeSsh()
+  await writeFile(join(fake.dir, 'ssh'), `#!${process.execPath}
+const { spawnSync } = require('node:child_process')
+const r = spawnSync('sh', ['-c', process.argv.at(-1)], { stdio: 'inherit' })
+process.exit(r.status ?? 1)
+`, { mode: 0o755 })
+  try {
+    await assert.rejects(
+      sshExec({ target: 'alias', controlPersist: 0, command: '-nonexistent-cmd' }),
+      (error) => {
+        assert.doesNotMatch(error.message, /eval:.*(?:illegal|invalid) option/i)
+        return true
+      },
+    )
+    const run = await sshRun({ target: 'alias', controlPersist: 0, command: '-nonexistent-cmd' })
+    assert.equal(run.code, 127)
+    assert.doesNotMatch(run.stderr, /eval:.*(?:illegal|invalid) option/i)
+  } finally {
     await fake.cleanup()
   }
 })

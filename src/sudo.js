@@ -72,11 +72,11 @@ const MAX_PASSWORD_BYTES = 8 * 1024
 const DRAIN_TIMEOUT_SECONDS = 5
 
 /** sudo configuration/plugin failures that a password cannot fix. */
-const CONFIG_RE = /no valid sudoers sources|unable to initialize policy plugin|error in \/|sudoers file.*(?:syntax|parse)|unknown option/i
+const CONFIG_RE = /no valid sudoers sources|unable to initialize policy plugin|error in \/|sudoers file.*(?:syntax|parse)|unknown option|effective uid is not 0|nosuid|unable to open audit/i
 /** sudo policy/configuration refusals a password cannot fix. */
-const POLICY_RE = /not in the sudoers file|not allowed to execute|command not allowed|no tty present|a terminal is required|must have a tty|requiretty|no askpass program/i
+const POLICY_RE = /not in the sudoers file|not allowed to execute|command not allowed|no tty present|a terminal is required|must have a tty|requiretty|no askpass program|account validation failure|account is locked/i
 /** An authentication failure a fresh password can address. */
-const AUTH_RE = /incorrect password|password is required|no password was provided|authentication failure|sorry, try again|incorrect passphrase/i
+const AUTH_RE = /incorrect password|password is required|no password was provided|authentication failure|authentication failed|incorrect authentication attempt|interactive authentication is required|no password read|sorry, try again|incorrect passphrase/i
 /** The remote shell could not find sudo itself. */
 const SETUP_RE = /(?:^|\n)(?:sh|bash): (?:sudo: )?(?:command )?not found|sudo: (?:command )?not found/i
 
@@ -101,15 +101,29 @@ export function buildSudoPromptScript({ socket, prompt, promptTimeoutSeconds, no
   return [
     'set +x +v',
     'umask 077',
-    `trap 'stty echo 2>/dev/null || true' EXIT`,
+    'unset HISTFILE',
+    '__pw_sent=0',
+    '__pw_cleanup() {',
+    '  stty echo 2>/dev/null || true',
+    '  unset pw',
+    '  if [ "$__pw_sent" = 0 ]; then',
+    '    __pw_sent=1',
+    `    printf 'ERR\\n' | ${askpass} 2>/dev/null || true`,
+    '  fi',
+    '}',
+    "trap '__pw_cleanup' EXIT",
+    "trap 'exit 129' HUP",
+    "trap 'exit 130' INT",
+    "trap 'exit 143' TERM",
     `printf '%s\\n' ${shq(prompt)} >&2`,
     `if ! IFS= read -r -s -t ${promptTimeoutSeconds} pw; then`,
     `  printf '\\n' >&2`,
+    '  __pw_sent=1',
     `  printf 'ERR\\n' | ${askpass}`,
     `  exit 1`,
     `fi`,
     `printf '\\n' >&2`,
-    `unset HISTFILE`,
+    '__pw_sent=1',
     `printf 'OK\\n%s' "$pw" | ${askpass}`,
     `unset pw`,
   ].join('\n')
@@ -179,15 +193,20 @@ async function promptForPassword(target, { promptTimeoutMs, signal }) {
     const seconds = Math.max(1, Math.ceil(promptTimeoutMs / 1000))
     const prompt = sudoPasswordPrompt(target)
 
+    let settlePrompt
     const received = new Promise((resolve) => {
       let settled = false
-      const settle = (value) => {
+      settlePrompt = (value) => {
         if (settled) return false
         settled = true
         resolve(value)
         return true
       }
       server = createServer((connection) => {
+        if (settled || raceLost) {
+          connection.destroy()
+          return
+        }
         connections.add(connection)
         connection.on('close', () => connections.delete(connection))
         const chunks = []
@@ -197,12 +216,18 @@ async function promptForPassword(target, { promptTimeoutMs, signal }) {
           chunks.length = 0
         }
         connection.on('data', (chunk) => {
+          if (settled || raceLost) {
+            chunk.fill(0)
+            connection.destroy()
+            discard()
+            return
+          }
           size += chunk.length
           if (size > MAX_PASSWORD_BYTES) {
             chunk.fill(0)
             connection.destroy()
             discard()
-            settle({ ok: false, error: 'the terminal sent an oversized sudo password payload' })
+            settlePrompt({ ok: false, error: 'the terminal sent an oversized sudo password payload' })
             return
           }
           chunks.push(chunk)
@@ -212,26 +237,34 @@ async function promptForPassword(target, { promptTimeoutMs, signal }) {
           discard()
           // A late connection after the timer/abort won must not leave its
           // secret in a dropped Buffer.
-          if (raceLost || !settle({ ok: true, data })) data.fill(0)
+          if (raceLost || !settlePrompt({ ok: true, data })) data.fill(0)
         })
         connection.on('close', () => discard())
         connection.on('error', () => {
           discard()
-          settle({ ok: false, error: 'the local sudo password channel failed' })
+          settlePrompt({ ok: false, error: 'the local sudo password channel failed' })
         })
       })
-      server.once('error', (error) => settle({ ok: false, error: `cannot open the local sudo password socket: ${error.message}` }))
     })
 
     try {
       await new Promise((resolve, reject) => {
-        server.once('listening', resolve)
-        server.once('error', reject)
+        const onListening = () => {
+          server.off('error', onListenError)
+          resolve()
+        }
+        const onListenError = (error) => {
+          server.off('listening', onListening)
+          reject(error)
+        }
+        server.once('listening', onListening)
+        server.once('error', onListenError)
         server.listen(socketPath)
       })
     } catch (error) {
       return { ok: false, error: `cannot open the local sudo password socket: ${error.message}` }
     }
+    server.on('error', (error) => settlePrompt({ ok: false, error: `cannot open the local sudo password socket: ${error.message}` }))
 
     // listen() creates the socket 0777 & ~umask; make it owner-only so a
     // restrictive umask cannot leave the same-user client unable to connect.
@@ -433,7 +466,7 @@ function innerScript(cdMark, startMark) {
     `cd "$__remote_ssh_dir" || { printf '\\n%s\\n' ${shq(cdMark)} >&2; exit 125; }`,
     'exec 0</dev/null',
     `printf '\\n%s\\n' ${shq(startMark)} >&2`,
-    'eval "$__remote_ssh_cmd"',
+    'eval -- "$__remote_ssh_cmd"',
     '__remote_ssh_rc=$?',
     'exit "$__remote_ssh_rc"',
   ].join('\n')
@@ -500,7 +533,7 @@ function stripMarks(stderr, marks) {
   const values = Object.values(marks)
   const kept = []
   for (const line of lines) {
-    if (values.includes(line)) {
+    if (values.includes(line.replace(/\r$/, ''))) {
       if (kept.length > 0 && kept[kept.length - 1] === '') kept.pop()
       continue
     }
@@ -512,15 +545,26 @@ function stripMarks(stderr, marks) {
 /**
  * Watch a byte stream for one standalone marker line without retaining it.
  * A split marker is completed across chunks. The line buffer is bounded: a
- * marker line is short, so an unterminated longer line cannot match it.
+ * marker line is short, so an unterminated longer line enters discard-until-LF
+ * mode and its tail can never be misclassified as a standalone marker.
  */
 export function markerLineWatcher(mark, onMatch) {
   let carry = Buffer.alloc(0)
+  let discardUntilNewline = false
   let done = false
   return (chunk) => {
     if (done) return
-    const buf = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk
     let start = 0
+    let buf
+    if (discardUntilNewline) {
+      const nl = chunk.indexOf(0x0a)
+      if (nl === -1) return
+      discardUntilNewline = false
+      buf = chunk
+      start = nl + 1
+    } else {
+      buf = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk
+    }
     for (;;) {
       const nl = buf.indexOf(0x0a, start)
       if (nl === -1) break
@@ -531,8 +575,13 @@ export function markerLineWatcher(mark, onMatch) {
       }
       start = nl + 1
     }
-    carry = Buffer.from(buf.subarray(start))
-    if (carry.length > 4096) carry = Buffer.alloc(0)
+    const tail = buf.subarray(start)
+    if (tail.length > 4096) {
+      carry = Buffer.alloc(0)
+      discardUntilNewline = true
+    } else {
+      carry = Buffer.from(tail)
+    }
   }
 }
 
@@ -546,11 +595,13 @@ function capCommandOutput(text, cap) {
 }
 
 /** Compact stderr for a reported error, keeping a leading policy line. */
-function errorDetail(stderr, marks) {
+function errorDetail(stderr, marks, stderrHead = '') {
   const lines = stripMarks(stderr, marks).trim().split('\n').filter(line => line.trim() !== '')
-  if (lines.length === 0) return ''
-  const policy = lines.find(line => /^(Sorry\b|sudo:|\[sudo\]|bash:)/i.test(line.trim()))
-  const tail = lines.slice(-3)
+  const headLines = stderrHead ? stripMarks(stderrHead, marks).trim().split('\n').filter(line => line.trim() !== '') : []
+  if (lines.length === 0 && headLines.length === 0) return ''
+  const policyRe = /^(Sorry\b|sudo:|\[sudo\]|bash:)/i
+  const policy = lines.find(line => policyRe.test(line.trim())) ?? headLines.find(line => policyRe.test(line.trim()))
+  const tail = (lines.length > 0 ? lines : headLines).slice(-3)
   const chosen = policy !== undefined && !tail.includes(policy) ? [policy, ...tail] : tail
   return chosen.map((line) => line.slice(0, 300)).join('\n')
 }
@@ -607,7 +658,11 @@ async function executeSudo(target, { command, workdir, mode, password, timeoutMs
   } catch (error) {
     // sshRun clears the cache itself on a genuine ssh-255 host-key failure;
     // text matching here would also catch a remote exit code that mentions it.
-    return { ok: false, error: error?.message ?? String(error) }
+    return {
+      ok: false,
+      error: error?.message ?? String(error),
+      hostKeyFailure: mode === 'password' && error?.code === 'HOST_KEY_VERIFICATION_FAILED',
+    }
   } finally {
     input?.fill(0)
   }
@@ -632,7 +687,7 @@ async function executeSudo(target, { command, workdir, mode, password, timeoutMs
       error: `sudo command did not finish within ${timeoutMs}ms`,
     }
   }
-  const detail = errorDetail(result.stderr, marks)
+  const detail = errorDetail(result.stderr, marks, result.stderrHead)
   // The START/authentication markers are printed before the command. Retained
   // stderr is still scanned for the other markers, but START's authority comes
   // from the stream watcher so a stderr flood cannot hide it.
@@ -751,6 +806,12 @@ export async function runSudoCommand(target, {
   maxStderr = DEFAULT_STDERR,
   signal,
 }) {
+  if (typeof command !== 'string' || command.length === 0) {
+    throw new Error('invalid sudo command: expected a non-empty string')
+  }
+  if (typeof workdir !== 'string' || workdir.length === 0) {
+    throw new Error('invalid sudo workdir: expected a non-empty string')
+  }
   for (const [name, value, maximum] of [
     ['timeoutMs', timeoutMs, 600_000], ['promptTimeoutMs', promptTimeoutMs, DEFAULT_PROMPT_TIMEOUT_MS],
     ['maxStdout', maxStdout, SUDO_MAX_STDOUT], ['maxStderr', maxStderr, SUDO_MAX_STDERR],
@@ -761,8 +822,6 @@ export async function runSudoCommand(target, {
   const remaining = () => Math.max(0, deadline - Date.now())
   const timedOut = () => ({ ok: false, timedOut: true, error: `sudo command did not finish within ${timeoutMs}ms` })
   const finish = (result) => {
-    if (!Number.isSafeInteger(maxStdout) || maxStdout < 1 || maxStdout > SUDO_MAX_STDOUT
-      || !Number.isSafeInteger(maxStderr) || maxStderr < 1 || maxStderr > SUDO_MAX_STDERR) throw new Error('invalid sudo output budget')
     const stdoutInfo = capCommandOutput(result.stdout ?? '', maxStdout)
     const stderrInfo = capCommandOutput(result.stderr ?? '', maxStderr)
     return {
@@ -807,7 +866,8 @@ export async function runSudoCommand(target, {
   if (ttlMs > 0) {
     const identityBudget = remaining()
     if (identityBudget <= 0) return timedOut()
-    identity = await resolveSshIdentity(target, { timeoutMs: Math.min(5000, identityBudget) })
+    identity = await resolveSshIdentity(target, { timeoutMs: Math.min(5000, identityBudget), signal })
+    if (signal?.aborted) return { ok: false, error: 'aborted' }
   }
   const promptBudget = Math.min(promptTimeoutMs, remaining())
   if (promptBudget <= 0) return timedOut()
@@ -826,6 +886,12 @@ export async function runSudoCommand(target, {
       timeoutMs: budget,
       signal,
     })
+    // executeSudo consumes and wipes its private password copy before the
+    // transport can report a host-key failure. Keep the cache-entry token so
+    // this call can still revoke exactly the credential it offered.
+    if (result.hostKeyFailure && acquired.token !== undefined) {
+      dropCachedSudoPassword(sudoCacheKey(target), acquired.token)
+    }
   } finally {
     acquired.password.fill(0)
   }

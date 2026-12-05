@@ -82,10 +82,60 @@ function lockOpts(opts = {}) {
  */
 const GATE_STALE_MS = 30_000
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const sleep = (ms, signal) => {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 const lockPathFor = (file) => `${file}.lock`
 const gatePathFor = (file) => `${file}.lock.recover`
 const ownerPathFor = (lockPath) => join(lockPath, 'owner')
+
+/**
+ * Create missing parent directories component-wise with 0700 so a restrictive
+ * process umask cannot leave intermediate directories unsearchable. Already
+ * existing directories keep their current permissions.
+ */
+export async function ensureParentDirs(dir) {
+  const missing = []
+  let existing = dir
+  for (;;) {
+    try {
+      const info = await stat(existing)
+      if (!info.isDirectory()) throw new Error(`store parent ${existing} is not a directory`)
+      break
+    } catch (e) {
+      if (e?.code !== 'ENOENT') throw e
+      const parent = dirname(existing)
+      if (parent === existing) throw e
+      missing.unshift(basename(existing))
+      existing = parent
+    }
+  }
+  for (const part of missing) {
+    existing = join(existing, part)
+    try {
+      await mkdir(existing, { mode: 0o700 })
+    } catch (e) {
+      if (e?.code !== 'EEXIST') throw e
+      // EEXIST may be a dangling symlink or a regular file; stat() surfaces
+      // ENOENT/ENOTDIR immediately instead of retrying into a lock timeout.
+      const info = await stat(existing)
+      if (!info.isDirectory()) throw new Error(`store parent ${existing} is not a directory`)
+      continue
+    }
+    await chmod(existing, 0o700)
+  }
+}
 
 /**
  * Remove orphaned staging directories left by crashed publishers. A staging
@@ -106,7 +156,7 @@ async function cleanStaleStaging(path, graceMs) {
   await Promise.all(names.filter((n) => n.startsWith(prefix)).map(async (name) => {
     const full = join(dir, name)
     try {
-      const { mtimeMs } = await stat(full)
+      const { mtimeMs } = await lstat(full)
       // A staging dir from a clock step back is still an orphan; do not let a
       // future mtime keep it forever.
       if (Math.abs(now - mtimeMs) > graceMs) await rm(full, { recursive: true, force: true }).catch(() => {})
@@ -277,7 +327,7 @@ async function gateLive(gatePath) {
   }
   if (g !== undefined) return Number.isInteger(g.pid) && pidAlive(g.pid)
   try {
-    return Math.abs(Date.now() - (await stat(gatePath)).mtimeMs) <= GATE_STALE_MS
+    return Math.abs(Date.now() - (await lstat(gatePath)).mtimeMs) <= GATE_STALE_MS
   } catch {
     return false // vanished mid-check
   }
@@ -461,7 +511,7 @@ async function acquireStoreLock(file, opts) {
               await releaseStoreLock({ lockPath, token }) // don't leak our own verified lock
               throw timedOut()
             }
-            await sleep(opts.retryMs)
+            await sleep(opts.retryMs, opts.signal)
           }
           let confirmed
           try {
@@ -482,7 +532,7 @@ async function acquireStoreLock(file, opts) {
     if (Date.now() >= deadline) {
       throw timedOut()
     }
-    await sleep(opts.retryMs)
+    await sleep(opts.retryMs, opts.signal)
   }
 }
 
@@ -524,46 +574,30 @@ async function releaseStoreLock(handle) {
  * @template T
  */
 export function withStoreLock(file, fn, opts) {
+  const signal = opts?.signal
+  if (signal?.aborted) return Promise.reject(new Error('aborted'))
   const prev = storeQueues.get(file) ?? Promise.resolve()
+  let started = false
+  let cancelledWhileQueued = false
+  let rejectQueued
+  const queuedAbort = signal ? new Promise((_, reject) => { rejectQueued = reject }) : undefined
+  const onQueuedAbort = () => {
+    if (!started) {
+      cancelledWhileQueued = true
+      rejectQueued(new Error('aborted'))
+    }
+  }
+  signal?.addEventListener('abort', onQueuedAbort, { once: true })
+
   const run = prev.then(async () => {
-    opts?.signal?.throwIfAborted?.()
-    // Create missing parents one component at a time and chmod each: a
-    // recursive mkdir's mode is umask-masked and a 0000 parent blocks its
-    // own children under a restrictive umask.
-    const dir = dirname(file)
-    const missing = []
-    let existing = dir
-    for (;;) {
-      try {
-        const info = await stat(existing)
-        if (!info.isDirectory()) throw new Error(`store parent ${existing} is not a directory`)
-        break
-      } catch (e) {
-        if (e?.code !== 'ENOENT') throw e
-        const parent = dirname(existing)
-        if (parent === existing) throw e
-        missing.unshift(basename(existing))
-        existing = parent
-      }
-    }
-    for (const part of missing) {
-      existing = join(existing, part)
-      try {
-        await mkdir(existing, { mode: 0o700 })
-      } catch (e) {
-        if (e?.code !== 'EEXIST') throw e
-        // EEXIST may be a dangling symlink or a regular file; stat() surfaces
-        // ENOENT/ENOTDIR immediately instead of retrying into a lock timeout.
-        const info = await stat(existing)
-        if (!info.isDirectory()) throw new Error(`store parent ${existing} is not a directory`)
-        continue
-      }
-      await chmod(existing, 0o700)
-    }
+    if (cancelledWhileQueued || signal?.aborted) throw new Error('aborted')
+    started = true
+    signal?.removeEventListener('abort', onQueuedAbort)
+    await ensureParentDirs(dirname(file))
     const lockOpts_ = lockOpts(opts)
     const handle = await acquireStoreLock(file, lockOpts_)
     try {
-      opts?.signal?.throwIfAborted?.()
+      if (signal?.aborted) throw new Error('aborted')
       return await fn()
     } finally {
       await releaseStoreLock(handle)
@@ -572,5 +606,11 @@ export function withStoreLock(file, fn, opts) {
   const tail = run.then(() => {}, () => {}) // never rejects; keep the queue alive
   storeQueues.set(file, tail)
   tail.then(() => { if (storeQueues.get(file) === tail) storeQueues.delete(file) })
-  return run
+  if (!queuedAbort) return run
+  const race = Promise.race([run, queuedAbort])
+  // Avoid unhandled rejection if `run` fails after `queuedAbort` already won.
+  run.catch(() => {})
+  return race.finally(() => {
+    signal.removeEventListener('abort', onQueuedAbort)
+  })
 }

@@ -99,8 +99,7 @@ function credentialSlot(key, identity) {
  * @returns {string}
  */
 export function sudoCacheGeneration(key) {
-  if (!generations.has(key)) generations.set(key, 0)
-  return `${resetEpoch}:${generations.get(key)}`
+  return `${resetEpoch}:${generations.get(key) ?? 0}`
 }
 
 /**
@@ -153,6 +152,11 @@ export function setCachedSudoPassword(key, password, ttlMs = sudoCacheTtlMs(), n
   const slot = credentialSlot(key, identity)
   dropEntry(slot)
   if (entries.size >= MAX_ENTRIES) {
+    for (const [candidate, existing] of entries) {
+      if (existing.expiresAt <= now) dropEntry(candidate)
+    }
+  }
+  if (entries.size >= MAX_ENTRIES) {
     // Evict the entry closest to expiry; it is the least likely to be useful.
     let oldestSlot
     let oldestAt = Infinity
@@ -172,7 +176,7 @@ export function setCachedSudoPassword(key, password, ttlMs = sudoCacheTtlMs(), n
     // the deadline independently (lazy expiry remains the source of truth).
     entry.timer = setTimeout(() => {
       const current = entries.get(slot)
-      if (current?.expiresAt === expiresAt) dropEntry(slot)
+      if (current?.id === entry.id) dropEntry(slot)
     }, ttlMs)
     entry.timer.unref()
   }

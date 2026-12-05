@@ -6,34 +6,45 @@
  * keep a single import site.
  */
 
-import { open, writeFile, rename, rm, mkdir, readdir, stat, lstat, realpath, chmod } from 'node:fs/promises'
+import { open, writeFile, rename, rm, readdir, lstat, realpath, chmod } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { parseTargets } from './target.js'
 
-import { withStoreLock as withFileLock, _lockTestHooks } from './lock.js'
+import { withStoreLock as withFileLock, ensureParentDirs, _lockTestHooks } from './lock.js'
 
 export { _lockTestHooks }
 
 const TMP_PREFIX = '.remote-ssh-targets.'
 const TMP_SUFFIX = '.tmp'
 
-/** Follow one symlink chain once; absent stores retain their creation path. */
+/** Canonicalize the parent directory when the store file path itself does not resolve. */
+async function canonicalStoreParent(file) {
+  try {
+    return join(await realpath(dirname(file)), basename(file))
+  } catch {
+    return file
+  }
+}
+
+/** Follow symlink chains across file and parent components; absent stores canonicalize an existing parent. */
 async function canonicalStore(file) {
   let info
   try {
     info = await lstat(file)
   } catch (error) {
-    if (error?.code === 'ENOENT') return file
+    if (error?.code === 'ENOENT') return canonicalStoreParent(file)
     throw error
   }
-  if (!info.isSymbolicLink()) return file
   try {
     return await realpath(file)
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      throw new Error(`target store ${file} is a symlink to a missing path; refusing to treat it as empty or replace the link`)
+      if (info.isSymbolicLink()) {
+        throw new Error(`target store ${file} is a symlink to a missing path; refusing to treat it as empty or replace the link`)
+      }
+      return canonicalStoreParent(file)
     }
     throw error
   }
@@ -64,7 +75,7 @@ async function sweepStaleTmp(dir) {
     .map(async (name) => {
       const full = join(dir, name)
       try {
-        const { mtimeMs } = await stat(full)
+        const { mtimeMs } = await lstat(full)
         if (Math.abs(now - mtimeMs) > STALE_TMP_MS) await rm(full, { force: true })
       } catch { /* raced away or unreadable */ }
     }))
@@ -78,13 +89,18 @@ async function sweepStaleTmp(dir) {
 export async function saveTargetStore(file, targets) {
   file = await canonicalStore(file)
   const dir = dirname(file)
-  await mkdir(dir, { recursive: true })
+  await ensureParentDirs(dir)
   await sweepStaleTmp(dir)
   // Unique per call (pid alone would collide across concurrent writers in one
   // process); removed on failure so a crash never leaves a stale tmp behind.
   const tmp = join(dir, `${TMP_PREFIX}${process.pid}.${randomUUID()}${TMP_SUFFIX}`)
-  // JSON.stringify omits optional fields whose value is undefined.
-  const body = targets.map((t) => ({ ...t, name: t.name, ssh: t.ssh, root: t.root }))
+  const body = targets.map((t) => ({
+    name: t.name,
+    ssh: t.ssh,
+    ...(t.port !== undefined ? { port: t.port } : {}),
+    root: t.root,
+    ...(t.controlPersist !== undefined ? { controlPersist: t.controlPersist } : {}),
+  }))
   const text = JSON.stringify(body, null, 2) + '\n'
   // Refuse a save that the read path (and every later call) would reject.
   if (Buffer.byteLength(text, 'utf8') > MAX_STORE_BYTES) {
