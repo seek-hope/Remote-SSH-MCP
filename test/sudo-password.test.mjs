@@ -19,7 +19,7 @@ async function fixture(run, { terminalPassword = SECRET, cacheMs = '1200000', te
   const validations = join(dir, 'validations.log')
   await writeFile(join(ssh.dir, 'sudo'), `#!/usr/bin/env bash
 case "$*" in
-  *"-n -H -v")
+  *"-n -v")
     if [ "$FAKE_SUDO_OK" = "1" ] || [ -f ${JSON.stringify(ticket)} ]; then exit 0; fi
     printf 'sudo: interactive authentication is required\\n' >&2
     exit 1

@@ -75,7 +75,7 @@ npm run verify
 - `ObservableSecrecy`：密码不出现在工具结果、任何文件、任何日志或任何进程 argv 中；
 - `CacheBounded`：截止时间之后缓存不再持有密码（定时器与惰性检查）。
 
-实现侧另有模型未覆盖的通道细节，由 `test/sudo-password.test.mjs` 和 `test/openssh-backend.test.mjs` 覆盖：密码先经一次与目标等价的 `sudo -k -S -p '' -H -v` 验证，验证通过才写入缓存；随后只用于认证阶段的 `sudo -S -p '' -H -v`，输入行先由远端 shell 读取，同一 shell 再确认 `sudo -n -H -v` 可用（否则以 96 退出并报告 `SUDO_TICKET_UNAVAILABLE`），最后通过 `sudo -n -H` 启动 root Python worker，用户命令无法读回密码。单次调用持有的临时副本在 SSH 接受 stdin 后清零，也不在 `CacheBounded` 的范围内。
+实现侧另有模型未覆盖的通道细节，由 `test/sudo-password.test.mjs` 和 `test/openssh-backend.test.mjs` 覆盖：密码先经一次与目标等价的 `sudo -k -S -p '' -v` 验证，验证通过才写入缓存；随后只用于认证阶段的 `sudo -S -p '' -v`，输入行先由远端 shell 读取，同一 shell 再确认 `sudo -n -v` 可用（否则以 96 退出并报告 `SUDO_TICKET_UNAVAILABLE`），最后通过 `sudo -n -H` 启动 root Python worker，用户命令无法读回密码。sudo 不接受 `-H` 与 `-v` 组合，因此 `-H` 只出现在启动 helper 的命令上。单次调用持有的临时副本在 SSH 接受 stdin 后清零，也不在 `CacheBounded` 的范围内。
 
 ## 模型与代码的对应
 

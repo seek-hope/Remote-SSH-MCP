@@ -46,17 +46,18 @@ export async function remoteJob(target, request, signal, timeoutMs = 120_000, pa
   if (target.principal === 'root' && target.backend === 'openssh' && target.root_mode === 'sudo') {
     command = password === undefined
       ? [
-          `if ! sudo -n -H -v; then printf '%s\\n' '__REMOTE_SSH_SUDO_AUTH__' >&2; exit 97; fi`,
+          // -H is a command option; sudo rejects it together with -v/-k.
+          `if ! sudo -n -v; then printf '%s\\n' '__REMOTE_SSH_SUDO_AUTH__' >&2; exit 97; fi`,
           `sudo -n -H -- ${interpreter}`,
           '__remote_ssh_status=$?; exit "$__remote_ssh_status"',
         ].join('\n')
       : [
           'IFS= read -r __remote_ssh_sudo_pw',
-          `if ! sudo -n -H -v; then printf '%s\\n' "$__remote_ssh_sudo_pw" | sudo -S -p '' -H -v || { printf '%s\\n' '__REMOTE_SSH_SUDO_AUTH__' >&2; exit 97; }; fi`,
+          `if ! sudo -n -v; then printf '%s\\n' "$__remote_ssh_sudo_pw" | sudo -S -p '' -v || { printf '%s\\n' '__REMOTE_SSH_SUDO_AUTH__' >&2; exit 97; }; fi`,
           // Some hosts (timestamp_timeout=0, no usable ticket directory) cannot
           // keep the credential the password just validated. Detect that here,
           // before consuming it, so the caller gets a clear diagnosis.
-          `if ! sudo -n -H -v; then printf '%s\\n' '__REMOTE_SSH_SUDO_TICKET__' >&2; exit 96; fi`,
+          `if ! sudo -n -v; then printf '%s\\n' '__REMOTE_SSH_SUDO_TICKET__' >&2; exit 96; fi`,
           'unset __remote_ssh_sudo_pw',
           `sudo -n -H -- ${interpreter}`,
           '__remote_ssh_status=$?; exit "$__remote_ssh_status"',
@@ -110,6 +111,7 @@ function commandText(result) {
 /**
  * Validate a password once, before it is cached or shared with concurrent
  * callers: -k discards any existing ticket so sudo actually checks the input.
+ * sudo rejects -H together with -v, so HOME is preserved only for the helper.
  * A rejected password costs one failed authentication instead of one per
  * concurrent caller (which can trip pam_faillock).
  */
@@ -118,7 +120,7 @@ async function verifySudoPassword(target, password, signal) {
   try {
     await sshExec({
       target: target.ssh, hostName: target.hostName, port: target.port, backend: target.backend, controlPersist: target.controlPersist,
-      command: `sudo -k -S -p '' -H -v`,
+      command: `sudo -k -S -p '' -v`,
       stdin, wipeStdin: true, signal, timeoutMs: 30_000,
     })
     return { ok: true }

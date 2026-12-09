@@ -15,7 +15,7 @@ async function fixture(run) {
   await writeFile(join(ssh.dir, 'sudo'), `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> ${JSON.stringify(sudoLog)}
 case "$*" in
-  *"-n -H -v")
+  *"-n -v")
     if [ "$FAKE_SUDO_OK" = "1" ]; then exit 0; fi
     printf 'sudo: a password is required\\n' >&2
     exit 1
@@ -88,7 +88,7 @@ test('OpenSSH root preflights and runs through sudo -n', () => fixture(async ({ 
   assert.ok(preflight)
   assert.match(preflight, /__remote_ssh_status=\$\?; exit "\$__remote_ssh_status"$/)
   const log = await readFile(sudoLog, 'utf8')
-  assert.match(log, /-n -H -v/)
+  assert.match(log, /-n -v/)
   assert.match(log, /-n -H -- python3/)
   const output = await call('ssh_job', { target: 'dev', principal: 'root', action: 'output', job_id: result.structuredContent.job_id })
   assert.equal(output.structuredContent.output, 'privileged')

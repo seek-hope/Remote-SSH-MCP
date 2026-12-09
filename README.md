@@ -214,7 +214,7 @@ root 命令只需要把工具换成 `ssh_root`：
 
 Tailscale root 连接不复用 ControlMaster，额外认证返回 `AUTH_REQUIRED` 和授权 URL。
 
-OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他账户在同一个远端 shell 中先尝试现有 sudo 票据，认证不足时用缓存的密码执行 `sudo -S -p '' -v`，成功后通过 `sudo -n -- python3 ...` 启动 root 任务 helper 和 worker。这样工作目录、进程组终止和初始化清理都由同一特权身份处理。
+OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他账户在同一个远端 shell 中先尝试现有 sudo 票据，认证不足时用缓存的密码执行 `sudo -S -p '' -v`，成功后通过 `sudo -n -H -- python3 ...` 启动 root 任务 helper 和 worker。这样工作目录、进程组终止和初始化清理都由同一特权身份处理。
 
 首次认证会在运行 MCP 的本机打开终端，用不回显的 `read -s` 读取一次密码，经 `0700` 私有 Unix socket 交给 MCP 进程。密码仅保留在内存和 SSH/sudo stdin 中，验证通过后默认缓存 20 分钟；在此期间同一目标的后续 `ssh_root` 调用无需再次输入。认证失败不会创建任务，错误密码会立即失效。无图形环境时需设置 `REMOTE_SSH_TERMINAL` 为可打开的终端命令，例如 `x-terminal-emulator -- bash -lc`。
 
@@ -289,7 +289,7 @@ OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他
 - `workdir` 只决定相对路径的默认位置，SSH 用户和 root 身份的操作权限不受该目录限制。
 - Tailscale SSH 权限属于本机 Tailscale 身份。能够使用该身份的本地用户或进程也可能获得相同远端权限，因此应使用专用开发设备、非 root 账户和最小权限策略。
 - root 能力会扩大 coding agent 的影响范围。`allow_root` 默认为 `true`；不需要 root 的目标应显式设为 `false`，并对 root 使用 Tailscale check mode。sudo 规则实际允许执行的是 `python3` helper，无法表达"只允许某些命令"；需要逐命令授权时应在远端用包装脚本实现。
-- sudo 密码缓存默认 20 分钟，按解析后的主机、用户和端口隔离；替换、清除、错误认证和过期都会覆盖清零。MCP 退出时清除全部缓存。密码在写入缓存前先用 `sudo -k -S -p '' -H -v` 验证一次：输错只产生一次失败认证，不会让每个并发调用各重试一次而触发 `pam_faillock`。验证后若主机无法保留 sudo 票据（例如 `timestamp_timeout=0`），返回 `SUDO_TICKET_UNAVAILABLE`，不创建任务。sudo 全程使用 `-H`，任务目录归属 root。
+- sudo 密码缓存默认 20 分钟，按解析后的主机、用户和端口隔离；替换、清除、错误认证和过期都会覆盖清零。MCP 退出时清除全部缓存。密码在写入缓存前先用 `sudo -k -S -p '' -v` 验证一次：输错只产生一次失败认证，不会让每个并发调用各重试一次而触发 `pam_faillock`。验证后若主机无法保留 sudo 票据（例如 `timestamp_timeout=0`），返回 `SUDO_TICKET_UNAVAILABLE`，不创建任务。启动 helper 时使用 `sudo -n -H`，任务目录归属 root；sudo 不接受 `-H` 与 `-v` 组合，因此票据检查不带 `-H`。
 - ACL 与 Tailscale 配置的变更属于管理操作，由用户在本机或 tailnet 管理控制台完成，MCP 不自动修改它们。
 
 ## 环境变量
