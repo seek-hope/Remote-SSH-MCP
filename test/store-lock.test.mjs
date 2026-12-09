@@ -21,11 +21,13 @@ import { spawn, spawnSync } from 'node:child_process'
 import { mkdtemp, writeFile, mkdir, utimes, rm, readdir, readFile, stat, chmod, symlink, lutimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { withStoreLock, readTargetStoreStrict as readTargetStore, saveTargetStore, _lockTestHooks } from '../src/store.js'
-import { manageTargets } from '../src/manage.js'
-import { installFakeSsh, installLocalSsh } from './helpers.mjs'
+import { withStoreLock, _lockTestHooks } from '../src/lock.js'
+import { readTargetStoreStrict as readTargetStore } from '../src/store.js'
+import { installFakeSsh, writeTargetStore } from './helpers.mjs'
 
 const STORE_URL = new URL('../src/store.js', import.meta.url).href
+const LOCK_URL = new URL('../src/lock.js', import.meta.url).href
+const HELPERS_URL = new URL('./helpers.mjs', import.meta.url).href
 const OWNER = 'owner'
 
 /** A pid that is guaranteed dead: start a child that exits immediately. */
@@ -84,14 +86,16 @@ async function lockArtifacts(dir) {
  */
 function spawnWorker(file, id, count) {
   const worker = `
-import { withStoreLock, readTargetStoreStrict as readTargetStore, saveTargetStore } from ${JSON.stringify(STORE_URL)}
+import { withStoreLock } from ${JSON.stringify(LOCK_URL)}
+import { readTargetStoreStrict as readTargetStore } from ${JSON.stringify(STORE_URL)}
+import { writeTargetStore } from ${JSON.stringify(HELPERS_URL)}
 const [file, id, count] = process.argv.slice(2)
 for (let i = 0; i < Number(count); i++) {
   await withStoreLock(file, async () => {
     const cur = await readTargetStore(file)
     await new Promise((r) => setTimeout(r, Math.floor(Math.random() * 15)))
-    cur.push({ name: 'w' + id + '-' + i, ssh: 'host' + id, root: '/r' })
-    await saveTargetStore(file, cur)
+    cur.push({ name: 'w' + id + '-' + i, backend: 'openssh', ssh: 'host' + id, workdir: '/r' })
+    await writeTargetStore(file, cur)
   }, { timeoutMs: 20000, graceMs: 1000, retryMs: 5 })
 }
 process.stdout.write('ok')
@@ -111,7 +115,7 @@ process.stdout.write('ok')
 test('withStoreLock serializes read-modify-write across CHILD PROCESSES: 60 mutations, none lost', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-xproc-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   // 5 processes x 12 mutations each (>= 50 total); every mutation re-reads
   // under the lock, with randomized in-lock delays to force interleaving.
   await Promise.all(Array.from({ length: 5 }, (_, w) => spawnWorker(file, w, 12)))
@@ -125,7 +129,7 @@ test('withStoreLock serializes read-modify-write across CHILD PROCESSES: 60 muta
 test('a burst of concurrent in-process acquirers keeps every critical section atomic', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-burst-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   let counter = 0
   const delay = (ms) => new Promise((r) => setTimeout(r, ms))
   await Promise.all(Array.from({ length: 12 }, () =>
@@ -133,8 +137,8 @@ test('a burst of concurrent in-process acquirers keeps every critical section at
       const cur = await readTargetStore(file)
       const seen = cur.length
       await delay(Math.random() * 5)
-      cur.push({ name: `t${seen}`, ssh: 'h', root: '/r' }) // name derived from the read: duplicates prove a lost update
-      await saveTargetStore(file, cur)
+      cur.push({ name: `t${seen}`, backend: 'openssh', ssh: 'h', workdir: '/r' }) // name derived from the read: duplicates prove a lost update
+      await writeTargetStore(file, cur)
       counter++
     }, { graceMs: 1000 }),
   ))
@@ -149,14 +153,14 @@ test('a burst of concurrent in-process acquirers keeps every critical section at
 test('a lock whose owner pid is DEAD is recovered instead of blocking', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-dead-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const ghost = await deadPid()
   await seedLock(file, { token: 'ghost.was-here', pid: ghost, at: new Date().toISOString() })
   const t0 = Date.now()
   await withStoreLock(file, async () => {
     const cur = await readTargetStore(file)
-    cur.push({ name: 'recovered', ssh: 'h', root: '/r' })
-    await saveTargetStore(file, cur)
+    cur.push({ name: 'recovered', backend: 'openssh', ssh: 'h', workdir: '/r' })
+    await writeTargetStore(file, cur)
   }, { timeoutMs: 5000, graceMs: 60_000, retryMs: 5 })
   assert.ok(Date.now() - t0 < 4000, 'dead-owner lock must be recovered quickly')
   assert.equal((await readTargetStore(file)).length, 1)
@@ -167,7 +171,7 @@ test('a lock whose owner pid is DEAD is recovered instead of blocking', async ()
 test('a lock with a LIVE valid pid is NEVER stolen for age alone', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-livepid-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const foreign = liveForeignProcess()
   try {
     const lockPath = await seedLock(
@@ -192,7 +196,7 @@ test('a lock with a LIVE valid pid is NEVER stolen for age alone', async () => {
 test('an EMPTY/invalid lock is only broken after the mtime grace (in-flight creates are safe)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-grace-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   // Fresh empty lock dir = a create that is mid-flight (mkdir done, owner
   // write pending): within the grace it must NOT be broken.
   const lockPath = await seedLock(file, {}, { empty: true })
@@ -212,7 +216,7 @@ test('an EMPTY/invalid lock is only broken after the mtime grace (in-flight crea
 test('a CORRUPT (unparsable) owner record is recovered once past the grace', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-corrupt-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const lockPath = `${file}.lock`
   await mkdir(lockPath)
   await writeFile(join(lockPath, OWNER), 'not json at all', 'utf8')
@@ -226,7 +230,7 @@ test('a CORRUPT (unparsable) owner record is recovered once past the grace', asy
 test('a stale recovery cannot delete or move a FRESH SUCCESSOR lock', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-successor-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const lockPath = `${file}.lock`
   const ghost = await deadPid()
   await seedLock(file, { token: 'ghost.stale', pid: ghost }, { ageMs: 60_000 })
@@ -268,7 +272,7 @@ test('a stale recovery cannot delete or move a FRESH SUCCESSOR lock', async () =
 test('an owner-write failure cleans its lock and surfaces the error', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-ownwrite-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   _lockTestHooks.writeOwner = async () => {
     const e = new Error('injected EIO')
     e.code = 'EIO'
@@ -292,7 +296,7 @@ test('an owner-write failure cleans its lock and surfaces the error', async () =
 test('release is token-checked: a successor owner record survives our release', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-release-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const lockPath = `${file}.lock`
   await withStoreLock(file, async () => {
     // Simulate a successor having taken over the (directory) lock while we
@@ -308,7 +312,7 @@ test('release is token-checked: a successor owner record survives our release', 
 test('a LIVE foreign lock times out (bounded wait), stays intact, and works again after release', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-live-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const foreign = liveForeignProcess()
   try {
     const lockPath = await seedLock(file, { token: 'foreign.holder', pid: foreign.pid, at: new Date().toISOString() })
@@ -331,7 +335,7 @@ test('a LIVE foreign lock times out (bounded wait), stays intact, and works agai
 test('a plain-file lock from an older plugin version is recovered (self-heal)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-oldfmt-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const lockPath = `${file}.lock`
   await writeFile(lockPath, `${JSON.stringify({ owner: 'old.format', pid: 1, at: '2020-01-01T00:00:00Z' })}\n`, 'utf8')
   const past = new Date(Date.now() - 10_000)
@@ -344,7 +348,7 @@ test('a plain-file lock from an older plugin version is recovered (self-heal)', 
 test('the lock is released in finally even when fn throws or times out waiting', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-finally-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   await assert.rejects(
     () => withStoreLock(file, async () => { throw new Error('boom') }, { timeoutMs: 5000, graceMs: 1000, retryMs: 5 }),
     /boom/,
@@ -363,7 +367,7 @@ test('the lock is released in finally even when fn throws or times out waiting',
 test('a recovery GATE whose recorded pid is LIVE is never stolen for age alone', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-gatelive-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const ghost = await deadPid()
   const lockPath = await seedLock(file, { token: 'ghost.stale', pid: ghost }, { ageMs: 60_000 })
   const foreign = liveForeignProcess()
@@ -391,7 +395,7 @@ test('a recovery GATE whose recorded pid is LIVE is never stolen for age alone',
 test('an OWNERLESS recovery gate gets its grace; once aged it is taken over', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-gategrace-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const ghost = await deadPid()
   await seedLock(file, { token: 'ghost.stale', pid: ghost }, { ageMs: 60_000 })
   // Fresh empty gate dir = a recoverer that crashed between mkdir and the
@@ -414,15 +418,15 @@ test('an OWNERLESS recovery gate gets its grace; once aged it is taken over', as
 test('a recovery GATE with a DEAD owner is taken over immediately', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-gatedead-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const ghost = await deadPid()
   await seedLock(file, { token: 'ghost.stale', pid: ghost }, { ageMs: 60_000 })
   await seedGate(file, { token: 'dead.recoverer', pid: ghost })
   const t0 = Date.now()
   await withStoreLock(file, async () => {
     const cur = await readTargetStore(file)
-    cur.push({ name: 'recovered', ssh: 'h', root: '/r' })
-    await saveTargetStore(file, cur)
+    cur.push({ name: 'recovered', backend: 'openssh', ssh: 'h', workdir: '/r' })
+    await writeTargetStore(file, cur)
   }, { timeoutMs: 5000, graceMs: 60_000, retryMs: 5 })
   assert.ok(Date.now() - t0 < 4000, 'a dead recoverer\'s gate must not block')
   assert.equal((await readTargetStore(file)).length, 1)
@@ -433,7 +437,7 @@ test('a recovery GATE with a DEAD owner is taken over immediately', async () => 
 test('GATE release is token-checked: a foreign gate survives our recovery', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-gatetoken-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const ghost = await deadPid()
   const lockPath = await seedLock(file, { token: 'ghost.stale', pid: ghost }, { ageMs: 60_000 })
   const gatePath = `${file}.lock.recover`
@@ -461,7 +465,7 @@ test('GATE release is token-checked: a foreign gate survives our recovery', asyn
 test('an acquirer backs off BEFORE creating the lock while a live gate stands', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-gatepre-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const foreign = liveForeignProcess()
   try {
     // No main lock exists at all — only a live recovery gate. Creating the
@@ -485,7 +489,7 @@ test('an acquirer backs off BEFORE creating the lock while a live gate stands', 
 test('an acquirer waits out a gate that appears around its create, then confirms its token', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-gatepost-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   let armed = false
   _lockTestHooks.writeOwner = async (staging, token, lockPath) => {
     if (armed) return
@@ -513,7 +517,7 @@ test('an acquirer waits out a gate that appears around its create, then confirms
 test('a WEDGED live gate bounds even a verified acquisition (own verified lock given up)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-gatewedge-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   let armed = false
   _lockTestHooks.writeOwner = async (staging, token, lockPath) => {
     if (armed) return
@@ -541,7 +545,7 @@ test('a WEDGED live gate bounds even a verified acquisition (own verified lock g
 test('an orphaned lock-staging directory older than the grace is swept during acquisition', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-stalestage-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const stale = `${file}.lock.staging.dead.token`
   await mkdir(stale)
   const past = new Date(Date.now() - 60_000)
@@ -560,7 +564,7 @@ test('an orphaned lock-staging directory older than the grace is swept during ac
 test('an orphaned gate-staging directory older than the grace is swept during recovery', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-gatestage-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   const ghost = await deadPid()
   await seedLock(file, { token: 'ghost.stale', pid: ghost }, { ageMs: 60_000 })
   const stale = `${file}.lock.recover.staging.dead.token`
@@ -577,57 +581,13 @@ test('a target store with a UTF-8 BOM is accepted', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-store-bom-'))
   const file = join(dir, 'targets.json')
   try {
-    await writeFile(file, '\uFEFF[{"name":"h","ssh":"h","root":"/"}]\n')
+    await writeFile(file, '\uFEFF[{"name":"h","backend":"openssh","ssh":"h","workdir":"/"}]\n')
     const targets = await readTargetStore(file)
     assert.equal(targets.length, 1)
     assert.equal(targets[0].name, 'h')
-    await saveTargetStore(file, targets)
+    await writeTargetStore(file, targets)
     assert.equal((await readTargetStore(file))[0].ssh, 'h')
   } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('the target store is 0600 even under a restrictive umask', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-store-mode-'))
-  const file = join(dir, 'targets.json')
-  const previous = process.umask(0o777)
-  try {
-    await saveTargetStore(file, [])
-    assert.equal((await stat(file)).mode & 0o777, 0o600)
-  } finally {
-    process.umask(previous)
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('update compares normalized destinations for the port override', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-manage-port-'))
-  const file = join(dir, 'targets.json')
-  const fake = await installLocalSsh()
-  try {
-    await saveTargetStore(file, [{ name: 'v6', ssh: 'user@::1', port: 2222, root: '/', controlPersist: 0 }])
-    await manageTargets({ action: 'update', target: 'v6', ssh: 'user@[::1]' }, file)
-    let [target] = await readTargetStore(file)
-    assert.equal(target.ssh, 'user@::1')
-    assert.equal(target.port, 2222, 'repeating the same bracketed destination keeps the port')
-
-    await manageTargets({ action: 'update', target: 'v6', ssh: 'other-host' }, file)
-    ;[target] = await readTargetStore(file)
-    assert.equal(target.port, undefined, 'a real ssh change clears the old port override')
-
-    await saveTargetStore(file, [{ name: 'v6', ssh: 'user@::1', port: 2222, root: '/', controlPersist: 0 }])
-    await manageTargets({ action: 'update', target: 'v6', ssh: 'user@[::1]:2200' }, file)
-    ;[target] = await readTargetStore(file)
-    assert.equal(target.ssh, 'user@::1')
-    assert.equal(target.port, 2200, 'an inline port replaces the stored override')
-
-    await manageTargets({ action: 'update', target: 'v6', ssh: 'user@[::1]:2300', port: null }, file)
-    ;[target] = await readTargetStore(file)
-    assert.equal(target.ssh, 'user@::1')
-    assert.equal(target.port, 2300, 'an inline port wins over port:null in the same update')
-  } finally {
-    await fake.cleanup()
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -859,22 +819,6 @@ test('lock creation chmods newly created nested directories under a restrictive 
   }
 })
 
-test('save refuses a store larger than the read cap and keeps the old file', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-store-save-cap-'))
-  const file = join(dir, 'targets.json')
-  try {
-    await saveTargetStore(file, [{ name: 'ok', ssh: 'h', root: '/' }])
-    const before = await readFile(file, 'utf8')
-    await assert.rejects(
-      saveTargetStore(file, [{ name: 'x'.repeat(9 * 1024 * 1024), ssh: 'h', root: '/' }]),
-      /exceed/,
-    )
-    assert.equal(await readFile(file, 'utf8'), before)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
 test('a dangling symlink store parent fails immediately, not as a lock timeout', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-store-dangling-parent-'))
   const link = join(dir, 'link')
@@ -895,80 +839,10 @@ test('a dangling symlink store parent fails immediately, not as a lock timeout',
   }
 })
 
-test('add verifies an executable root and creates it umask-safely', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-manage-root-'))
-  const store = join(dir, 'targets.json')
-  const ssh = await installLocalSsh()
-  const root = join(dir, 'nested', 'project')
-  try {
-    await writeFile(ssh.log, '')
-    const previous = process.umask(0o777)
-    try {
-      await manageTargets({ action: 'add', name: 't', ssh: 'h', root, create: true, controlPersist: 0 }, store)
-    } finally {
-      process.umask(previous)
-    }
-    assert.equal((await stat(root)).mode & 0o777, 0o700)
-
-    // A missing root without create is rejected (covers the test -d check).
-    await assert.rejects(
-      manageTargets({ action: 'add', name: 'missing', ssh: 'h', root: join(dir, 'missing-root'), controlPersist: 0 }, store),
-      /does not exist or is not accessible/,
-    )
-    // An executable regular file is not a directory.
-    const fileRoot = join(dir, 'file-root')
-    await writeFile(fileRoot, 'x', { mode: 0o755 })
-    await assert.rejects(
-      manageTargets({ action: 'add', name: 'file-root', ssh: 'h', root: fileRoot, controlPersist: 0 }, store),
-      /not a directory/,
-    )
-    await assert.rejects(
-      manageTargets({ action: 'add', name: 'file-root-create', ssh: 'h', root: fileRoot, create: true, controlPersist: 0 }, store),
-      /not a directory/,
-    )
-
-    if (process.getuid?.() !== 0) {
-      const locked = join(dir, 'locked')
-      await mkdir(locked)
-      await chmod(locked, 0)
-      await assert.rejects(
-        manageTargets({ action: 'add', name: 'noexec', ssh: 'h', root: locked, controlPersist: 0 }, store),
-        /not searchable/,
-      )
-      await assert.rejects(
-        manageTargets({ action: 'add', name: 'noexec-create', ssh: 'h', root: locked, create: true, controlPersist: 0 }, store),
-        /not searchable/,
-      )
-
-      // A root path containing a sentinel must not be classified as missing:
-      // only standalone stderr marker lines count.
-      const readOnlyParent = join(dir, 'read-only-parent')
-      await mkdir(readOnlyParent)
-      await chmod(readOnlyParent, 0o555)
-      try {
-        const markerRoot = join(readOnlyParent, '__REMOTE_SSH_ROOT_MISSING__', 'child')
-        await assert.rejects(
-          manageTargets({ action: 'add', name: 'marker-path', ssh: 'h', root: markerRoot, create: true, controlPersist: 0 }, store),
-          (error) => {
-            assert.doesNotMatch(error.message, /does not exist or is not accessible/)
-            assert.match(error.message, /Cannot create remote root|Permission denied/)
-            return true
-          },
-        )
-      } finally {
-    await chmod(readOnlyParent, 0o755)
-      }
-    }
-  } finally {
-    await ssh.cleanup()
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
 test('aborting a queued same-process withStoreLock caller rejects promptly without disturbing active or next callers', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-lock-queued-abort-'))
   const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [])
+  await writeTargetStore(file, [])
   try {
     let releaseFirst
     let markEntered
@@ -994,21 +868,6 @@ test('aborting a queued same-process withStoreLock caller rejects promptly witho
     assert.deepEqual(await lockArtifacts(dir), [])
   } finally {
     await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('saveTargetStore creates missing nested parents with 0700 under a restrictive umask', async () => {
-  const base = await mkdtemp(join(tmpdir(), 'dsh-store-save-umask-'))
-  const file = join(base, 'a', 'b', 'targets.json')
-  const previous = process.umask(0o777)
-  try {
-    await saveTargetStore(file, [{ name: 'h', ssh: 'h', root: '/' }])
-    assert.equal((await stat(join(base, 'a'))).mode & 0o777, 0o700)
-    assert.equal((await stat(join(base, 'a', 'b'))).mode & 0o777, 0o700)
-    assert.equal((await stat(file)).mode & 0o777, 0o600)
-  } finally {
-    process.umask(previous)
-    await rm(base, { recursive: true, force: true })
   }
 })
 

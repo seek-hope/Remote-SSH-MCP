@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { makeEditTool, makeWriteTool } from '../src/tools/files.js'
+import { makeEditTool, makeWriteTool } from './factories.mjs'
 import { installLocalSsh } from './helpers.mjs'
 
 async function withLocalSsh(run) {

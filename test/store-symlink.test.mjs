@@ -5,10 +5,11 @@ import { spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { symlink } from 'node:fs/promises'
-import { manageTargets } from '../src/manage.js'
-import { readTargetStoreStrict, saveTargetStore, withStoreLock } from '../src/store.js'
+import { withStoreLock } from '../src/lock.js'
+import { readTargetStoreStrict } from '../src/store.js'
+import { writeTargetStore } from './helpers.mjs'
 
-test('a symlinked target store stays a symlink through save and management', async () => {
+test('a symlinked target store stays a symlink through rewrites', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-store-symlink-'))
   const real = join(dir, 'dotfiles', 'targets.json')
   const link = join(dir, 'config', 'targets.json')
@@ -17,12 +18,31 @@ test('a symlinked target store stays a symlink through save and management', asy
     await mkdir(join(dir, 'config'))
     await writeFile(real, '[]\n')
     await symlink(real, link)
-    await saveTargetStore(link, [{ name: 'kept', ssh: 'kept-host', root: '/', controlPersist: 0 }])
+    await writeTargetStore(link, [{ name: 'kept', backend: 'openssh', ssh: 'kept-host', workdir: '/' }])
     assert.equal((await lstat(link)).isSymbolicLink(), true, 'save must not replace the configured link')
     assert.equal(JSON.parse(await readFile(real, 'utf8'))[0].name, 'kept')
-    await manageTargets({ action: 'remove', target: 'kept' }, link)
-    assert.equal((await lstat(link)).isSymbolicLink(), true, 'management must update the link target')
+    await writeTargetStore(link, [])
+    assert.equal((await lstat(link)).isSymbolicLink(), true, 'a rewrite must update the link target')
     assert.deepEqual(await readTargetStoreStrict(real), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a store saved in a non-UTF-8 encoding is diagnosed and preserved through its symlink', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-store-encoding-'))
+  const real = join(dir, 'real.json')
+  const link = join(dir, 'targets.json')
+  const targets = [{ name: 'build', backend: 'openssh', ssh: 'build', workdir: '/café' }, { name: 'old', backend: 'openssh', ssh: 'old', workdir: '/' }]
+  try {
+    const original = Buffer.from(JSON.stringify(targets), 'latin1')
+    await writeFile(real, original)
+    await symlink(real, link)
+    await assert.rejects(readTargetStoreStrict(link), /UTF-8/)
+    assert.deepEqual(await readFile(real), original)
+    assert.equal((await lstat(link)).isSymbolicLink(), true)
+    await writeFile(real, '\ufeff' + JSON.stringify(targets))
+    assert.equal((await readTargetStoreStrict(link))[0].workdir, '/café')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -34,10 +54,7 @@ test('a dangling target-store symlink is rejected instead of replaced', async ()
   try {
     await symlink(join(dir, 'missing.json'), link)
     await assert.rejects(readTargetStoreStrict(link), /symlink to a missing path/)
-    await assert.rejects(
-      saveTargetStore(link, [{ name: 'x', ssh: 'x', root: '/', controlPersist: 0 }]),
-      /symlink to a missing path/,
-    )
+    await assert.rejects(readTargetStoreStrict(link), /symlink to a missing path/)
     assert.equal((await lstat(link)).isSymbolicLink(), true)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -48,11 +65,11 @@ test('a symlinked parent directory canonicalizes the lock path for absent and ex
   const dir = await mkdtemp(join(tmpdir(), 'remote-store-parent-link-'))
   const realDir = join(dir, 'real')
   const linkDir = join(dir, 'link')
-  const storeUrl = new URL('../src/store.js', import.meta.url).href
+  const lockUrl = new URL('../src/lock.js', import.meta.url).href
   const lockOpts = { timeoutMs: 120, graceMs: 1000, retryMs: 10 }
   const spawnLockAttempt = (storePath) => new Promise((resolve, reject) => {
     const script = [
-      `import { withStoreLock } from ${JSON.stringify(storeUrl)}`,
+      `import { withStoreLock } from ${JSON.stringify(lockUrl)}`,
       `await withStoreLock(${JSON.stringify(storePath)}, async () => {}, ${JSON.stringify(lockOpts)})`,
     ].join('\n')
     const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -94,7 +111,7 @@ test('a symlinked parent directory canonicalizes the lock path for absent and ex
     }, { timeoutMs: 3000, graceMs: 1000, retryMs: 10 })
 
     await verifyConcurrentSerialization()
-    await saveTargetStore(join(linkDir, 'targets.json'), [])
+    await writeTargetStore(join(linkDir, 'targets.json'), [])
     await verifyConcurrentSerialization()
   } finally {
     await rm(dir, { recursive: true, force: true })

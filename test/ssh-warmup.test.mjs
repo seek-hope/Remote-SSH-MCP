@@ -57,11 +57,11 @@ async function waitForCalls(log, predicate) {
   throw new Error('fake ssh did not reach the expected call')
 }
 
-for (const interactive of [false, true]) test(`caller cancellation preserves shared warm-up (interactive=${interactive})`, async () => {
+test('caller cancellation preserves the shared warm-up', async () => {
   await withFakeSsh(async (log) => {
-    const target = { name: 'warm-shared', ssh: `warm-shared-${interactive}`, root: '/srv', controlPersist: 60 }
+    const target = { name: 'warm-shared', ssh: 'warm-shared', root: '/srv', controlPersist: 60 }
     const ctrlA = new AbortController()
-    const a = ensureControlMaster(target, { interactive, signal: ctrlA.signal })
+    const a = ensureControlMaster(target, { signal: ctrlA.signal })
     let b
     let ra
     try {
@@ -69,7 +69,7 @@ for (const interactive of [false, true]) test(`caller cancellation preserves sha
       ctrlA.abort()
       ra = await a
       // The later caller arrives AFTER the first caller has detached.
-      b = ensureControlMaster(target, { interactive })
+      b = ensureControlMaster(target)
       await waitForCalls(log, calls => calls.filter(argv => argv.includes('-O')).length === 3)
       // B has completed its outer check; give it a scheduling turn to join the
       // blocked shared warm-up before releasing that warm-up. Otherwise a slow

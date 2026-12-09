@@ -3,25 +3,23 @@
  *
  * Every operation spawns one `ssh` process — no ssh2 dependency, no sftp.
  * Connection reuse is delegated to OpenSSH ControlMaster/ControlPersist:
- * ordinary calls use `auto` (reuse a master when one exists); the `connect`
- * action warms one up interactively in a temporary terminal. Plain key/agent
- * calls still use BatchMode.
+ * ordinary calls use `auto` (reuse a master when one exists). Tailscale and
+ * OpenSSH authentication both happen without interactive tool prompts.
  */
 
 import { spawn } from 'node:child_process'
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, unlink } from 'node:fs/promises'
-import { homedir, tmpdir } from 'node:os'
+import { chmod, lstat, mkdir, stat, unlink } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
-import { effectiveControlPersist, hasUnpairedSurrogate } from './target.js'
-import { clearCachedSudoPassword, sudoCacheKey } from './sudocache.js'
-import { withStoreLock } from './store.js'
+import { effectiveControlPersist, hasUnpairedSurrogate } from './targets.js'
+import { withStoreLock } from './lock.js'
+import { tailscaleAuthorizationUrl } from './tailscale.js'
 
 
 /** ControlMaster socket directory (0700 — OpenSSH rejects a shared dir). */
 const controlDir = () => {
-  const dir = resolve(process.env.REMOTE_SSH_CONTROL_DIR || join(homedir(), '.cache', 'remote-ssh', 'control'))
+  const dir = resolve(process.env.REMOTE_SSH_CONTROL_DIR || join(homedir(), '.cache', 'remote-ssh', 'control-v3'))
   // OpenSSH reparses -o values: whitespace and control chars are invalid or
   // split tokens, quotes change parsing, $/{}/% trigger expansion, and a
   // backslash pair is unescaped. A single backslash and a mid-value # are
@@ -34,10 +32,6 @@ const controlDir = () => {
 
 /** In-flight ControlMaster warm-ups, one per ssh destination. */
 const masterWarmers = new Map()
-
-/** Recent interactive warm-up failures, used to avoid popping terminal after terminal. */
-const recentWarmFailures = new Map()
-const WARM_FAILURE_RETRY_MS = 30_000
 
 /** A short-lived performance hint only; a real transport result always wins. */
 const masterHealth = new Map()
@@ -79,11 +73,13 @@ function recordMasterHealth(key) {
 // channel is not an interactive session. Older clients lack the newer session
 // options (and cannot have those options in their config either).
 const SESSION_ARGS = [
-  '-o', 'IgnoreUnknown=RemoteCommand,SessionType,StdinNull,ForkAfterAuthentication',
+  '-o', 'IgnoreUnknown=RemoteCommand,SessionType,StdinNull,ForkAfterAuthentication,ProxyJump',
   '-o', 'RemoteCommand=none', '-o', 'ClearAllForwardings=yes',
   '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ForwardX11Trusted=no',
   '-o', 'PermitLocalCommand=no',
 ]
+const TAILSCALE_SESSION_ARGS = [...SESSION_ARGS, '-o', 'ProxyJump=none', '-o', 'ProxyCommand=none']
+const sessionArgs = opts => opts.backend === 'openssh' ? SESSION_ARGS : TAILSCALE_SESSION_ARGS
 
 /** Linux caps one argv element at 128 KiB; leave room for ssh's own options. */
 const MAX_REMOTE_ARG_BYTES = 96 * 1024
@@ -91,17 +87,7 @@ const MAX_REMOTE_ARG_BYTES = 96 * 1024
 const MAX_STDERR_HEAD = 8 * 1024
 const HOST_KEY_RE = /host key verification failed|remote host identification has changed/i
 
-/**
- * A changed host identity must not keep a sudo password cached for the old
- * host. Any tool's transport error can expose the change (including
- * controlPersist=0 targets where the warm-up path never runs).
- */
-function clearSudoCacheOnHostKeyFailure(opts, stderr) {
-  if (!HOST_KEY_RE.test(stderr)) return
-  clearCachedSudoPassword(sudoCacheKey({ ssh: opts.target, port: opts.port }))
-}
-
-/** Apply the same keepalive policy to key/agent and terminal-created masters. */
+/** Apply the same keepalive policy to every SSH connection. */
 function keepaliveArgs() {
   const option = (name, fallback, min) => {
     const raw = process.env[name]
@@ -168,6 +154,13 @@ function portArgs(target) {
   return target.port !== undefined ? ['-p', String(target.port)] : []
 }
 
+/** Pin Tailscale's canonical endpoint ahead of any HostName from ssh_config. */
+function hostNameArgs(target) {
+  if (target.hostName === undefined) return []
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/.test(target.hostName)) throw new Error('SSH HostName must be a canonical Tailscale DNS name or IP')
+  return ['-o', `HostName=${target.hostName}`]
+}
+
 /**
  * ControlMaster/ControlPersist args for ordinary tool calls. `auto` reuses an
  * existing master when present and otherwise falls back to a plain connection
@@ -178,9 +171,12 @@ function controlArgs(opts) {
   if (process.platform === 'win32') return [] // ControlMaster sockets are not wired up on Windows here
   const seconds = effectiveControlPersist(opts)
   if (seconds <= 0) return ['-o', 'ControlMaster=no', '-o', 'ControlPath=none']
+  // A warm-up resolves %C once with ssh -G; every command for that master must
+  // use the identical path, because options such as ProxyJump=none change the
+  // %C hash. resolvedSocket removes that mismatch entirely.
   return [
     '-o', 'ControlMaster=auto',
-    '-o', `ControlPath=${controlDir()}/%C`,
+    '-o', `ControlPath=${opts.resolvedSocket ?? `${controlDir()}/%C`}`,
     '-o', `ControlPersist=${seconds}`,
   ]
 }
@@ -192,7 +188,7 @@ function assertNoNulOrUnpaired(text, label) {
   if (hasUnpairedSurrogate(text)) throw new Error(`${label} contains an unpaired UTF-16 surrogate`)
 }
 
-/** Tool processes never prompt; authentication happens only in a terminal. */
+/** Tool processes never prompt; Tailscale SSH handles authentication. */
 export async function sshSpawn(opts, command) {
   const { target, port, controlPersist } = opts
   if (typeof target !== 'string' || !target || target.startsWith('-') || /[\s\0]/.test(target)) {
@@ -200,17 +196,20 @@ export async function sshSpawn(opts, command) {
   }
   assertNoNulOrUnpaired(target, 'ssh destination')
   assertNoNulOrUnpaired(command, 'remote command')
-  const ctl = controlArgs({ controlPersist })
+  const ctl = controlArgs({ controlPersist, resolvedSocket: opts.resolvedSocket })
   if (effectiveControlPersist({ controlPersist }) > 0) await ensureControlDir()
   const portOptionArgs = portArgs({ port })
+  const canonicalHostArgs = hostNameArgs(opts)
   // A single ASCII argument also survives csh/tcsh newline/history quoting.
   // Decode inside POSIX sh without consuming the command's stdin payload.
   const encoded = Buffer.from(command, 'utf8').toString('base64')
-  const script = `remote_ssh_script=$(printf %s ${encoded} | base64 -d) && eval -- "$remote_ssh_script"`
+  // A leading space protects dash-prefixed commands. POSIX eval takes no
+  // options, and shells such as ash would execute `--` as a command.
+  const script = `remote_ssh_script=$(printf %s ${encoded} | base64 -d) && eval " $remote_ssh_script"`
   const remoteArg = `sh -c ${shq(script)}`
   const remoteArgBytes = Buffer.byteLength(remoteArg)
   if (remoteArgBytes > MAX_REMOTE_ARG_BYTES) {
-    throw new Error(`remote command is too large for one ssh argument (${remoteArgBytes} bytes encoded, limit ${MAX_REMOTE_ARG_BYTES}); use bash run_in_background, or write the script to a remote file and run it`)
+    throw new Error(`remote command is too large for one ssh argument (${remoteArgBytes} bytes encoded, limit ${MAX_REMOTE_ARG_BYTES}); start a persistent job, or write the script to a remote file and run it`)
   }
   // Isolated integration environments can supply a client config without
   // changing HOME or a developer's real ~/.ssh/config. Normal calls leave
@@ -219,10 +218,10 @@ export async function sshSpawn(opts, command) {
   return {
     command: 'ssh',
     // `--` ends option parsing so a destination can never be read as an option.
-    args: ['-T', ...configArgs, ...SESSION_ARGS, ...keepaliveArgs(),
+    args: ['-T', ...configArgs, ...sessionArgs(opts), ...keepaliveArgs(),
       '-o', 'SessionType=default', '-o', 'StdinNull=no', '-o', 'ForkAfterAuthentication=no',
       '-o', 'ConnectTimeout=20', '-o', 'LogLevel=ERROR', '-o', 'StrictHostKeyChecking=yes', '-o', 'BatchMode=yes',
-      ...ctl, ...portOptionArgs, '--', target, remoteArg],
+      ...ctl, ...canonicalHostArgs, ...portOptionArgs, '--', target, remoteArg],
   }
 }
 
@@ -234,8 +233,7 @@ export function shq(s) {
 /**
  * A usable `ssh -G` answer needs complete, newline-terminated hostname, user
  * and port lines. A partial write (for example a truncated port) must not be
- * accepted as an identity: caching the password under it would make the next
- * complete resolution miss and prompt again.
+ * accepted as a complete identity: partial configuration is never cached.
  */
 function completeSshIdentity(out) {
   // Accept LF and CRLF: `.` matches the CR, and `pick()` trims it later.
@@ -252,7 +250,7 @@ function completeSshIdentity(out) {
 export async function resolveSshIdentity(target, { timeoutMs = 5000, signal } = {}) {
   if (signal?.aborted) return undefined
   try {
-    const spec = await sshSpawn({ target: target.ssh, port: target.port, controlPersist: 0 }, 'true')
+    const spec = await sshSpawn({ target: target.ssh, port: target.port, backend: target.backend, controlPersist: 0 }, 'true')
     const stdout = await runSshG(spec, {
       timeoutMs: Math.min(timeoutMs, 5000),
       accept: completeSshIdentity,
@@ -403,12 +401,11 @@ export function keepTail(chunks, byteCount, chunk, cap) {
 
 /**
  * Spawn one ssh child and collect its streams with tail-keeping; the transport
- * mechanics shared by sshExec and sshRun. A race between abort, timeout, spawn
+ * mechanics used by sshExec. A race between abort, timeout, spawn
  * error and close settles exactly once.
  *
  * - `onTimeout` (optional): return the Error to reject with. When omitted, a
- *   timeout only kills the child and lets `close` resolve (sshRun reads
- *   `timedOut` itself).
+ *   timeout only kills the child and lets `close` settle.
  * - `onClose` receives the collected streams and a `settle` handle
  *   (`resolve`/`reject`) so each caller maps the transport result its own way.
  */
@@ -482,13 +479,21 @@ function runSshChild(spec, { stdin, signal, timeoutMs, maxStdout, maxStderr, wip
     // keepTail bounds memory on both streams and keeps the TAIL, so the error
     // message (last stderr lines) and any truncation/exit marker stay accurate.
     child.stdout.on('data', (d) => {
+      if (settled) return
       const kept = onStdout ? onStdout(d) : d
       if (!kept || kept.length === 0) return
       outTotal += kept.length
       outBytes = keepTail(outChunks, outBytes, kept, maxStdout)
     })
     child.stderr.on('data', (d) => {
-      onStderr?.(d)
+      if (settled) return
+      const earlyError = onStderr?.(d)
+      if (earlyError instanceof Error) {
+        killTree()
+        releasePipes()
+        finish(reject, earlyError)
+        return
+      }
       if (errHeadBytes < MAX_STDERR_HEAD) {
         const take = Math.min(d.length, MAX_STDERR_HEAD - errHeadBytes)
         errHeadChunks.push(d.subarray(0, take))
@@ -556,12 +561,29 @@ export async function sshExec(opts) {
     wipe()
     throw error
   }
+  let authTail = ''
+  const watchTailscaleAuth = chunk => {
+    // The URL is ASCII and can arrive split across chunks. Tailscale keeps the
+    // SSH process open while the user authorizes, so waiting for close would
+    // hide the only actionable instruction until the command timeout.
+    authTail = (authTail + chunk.toString('utf8')).slice(-8192)
+    const url = tailscaleAuthorizationUrl(authTail)
+    if (!url) return undefined
+    const error = new Error(`Tailscale SSH authorization is required: ${url}`)
+    error.code = 'AUTH_REQUIRED'
+    error.details = { authorization_url: url }
+    return error
+  }
+  const onStderr = opts.backend === 'openssh'
+    ? opts.onStderr
+    : (chunk) => watchTailscaleAuth(chunk) ?? opts.onStderr?.(chunk)
   return runSshChild(spec, {
     stdin, signal, timeoutMs, maxStdout, maxStderr, wipeStdin,
+    onStderr,
     onTimeout: () => new Error(`ssh timeout after ${timeoutMs}ms: ${command.slice(0, 120)}`),
     onClose: ({ transportCode, timedOut, settled, outChunks, errChunks, errHeadChunks, outTotal, errTotal, settle }) => {
       // A timeout/abort already settled the promise; the late close must not
-      // clear the sudo cache based on whatever stderr was collected.
+      // change the transport diagnosis after the caller has moved on.
       if (timedOut || settled) return
       const stderrInfo = decodeTail(errChunks, errTotal, maxStderr)
       const stderr = stderrInfo.text
@@ -573,10 +595,11 @@ export async function sshExec(opts) {
         // problem. Scan the head as well as the tail so a stderr flood after
         // the host-key line does not hide it.
         const hostKey = transportCode === 255 && HOST_KEY_RE.test(`${stderrHead}\n${stderrInfo.rawText}`)
-        if (hostKey) clearSudoCacheOnHostKeyFailure(opts, `${stderrHead}\n${stderrInfo.rawText}`)
         const tail = hostKey ? 'host key verification failed' : stderr.trim().split('\n').slice(-5).join('\n')
         const error = new Error(`remote command failed (exit ${transportCode}): ${tail || '(no stderr)'}`)
-        if (hostKey) error.code = 'HOST_KEY_VERIFICATION_FAILED'
+        error.code = hostKey ? 'HOST_KEY_VERIFICATION_FAILED'
+          : transportCode === 255 ? 'SSH_TRANSPORT_FAILED' : 'REMOTE_HELPER_FAILED'
+        error.transportCode = transportCode
         return settle.reject(error)
       }
       const out = Buffer.concat(outChunks)
@@ -607,140 +630,6 @@ export async function sshExec(opts) {
  *   stdoutTruncated?: boolean, stderrRawTruncated?: boolean,
  *   stderrTruncated?: boolean }>}
  */
-export async function sshRun(opts) {
-  const {
-    command,
-    stdin,
-    signal,
-    timeoutMs = 120_000,
-    maxStdout = 4 * 1024 * 1024,
-    maxStderr = 64 * 1024,
-    wipeStdin = false,
-    onStderr,
-  } = opts
-  const MARK = `__REMOTE_SSH_EXIT_${randomUUID()}__`
-  // Subshell, not brace group: an `exit` inside the command must not kill the
-  // wrapper before the marker is printed. The marker is random per call.
-  const wrapped = `( ${command}\n); __rc=$?; echo "${MARK}\${__rc}"`
-  const wipe = () => { if (wipeStdin && Buffer.isBuffer(stdin)) stdin.fill(0) }
-  let spec
-  try {
-    spec = await sshSpawn(opts, wrapped)
-  } catch (error) {
-    invalidateMasterHealth()
-    wipe()
-    throw error
-  }
-  const needle = Buffer.from(MARK, 'utf8')
-  let carry = Buffer.alloc(0)
-  let markerCode
-  // Detect the marker while streaming, before post-marker descendant output
-  // can evict it from the tail buffer. Bytes after the marker line belong to
-  // descendants, not the command, and are discarded.
-  const scanMarker = (chunk) => {
-    if (markerCode !== undefined) return Buffer.alloc(0)
-    const buf = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk
-    carry = Buffer.alloc(0)
-    let search = 0
-    for (;;) {
-      const idx = buf.indexOf(needle, search)
-      if (idx === -1) {
-        const keep = Math.min(buf.length, needle.length + 16)
-        carry = Buffer.from(buf.subarray(buf.length - keep))
-        return buf.subarray(0, buf.length - keep)
-      }
-      const end = buf.indexOf(0x0a, idx + needle.length)
-      if (end === -1) {
-        if (buf.length - idx > needle.length + 16) {
-          // Too long to be our 'marker + small exit code' line.
-          search = idx + needle.length
-          continue
-        }
-        carry = Buffer.from(buf.subarray(idx))
-        return buf.subarray(0, idx)
-      }
-      const text = buf.subarray(idx + needle.length, end).toString('latin1').trim()
-      const code = Number(text)
-      if (/^\d{1,3}$/.test(text) && code <= 255) {
-        markerCode = code
-        return buf.subarray(0, idx)
-      }
-      search = idx + needle.length
-    }
-  }
-  // No onTimeout: a local timeout only kills the child and lets `close`
-  // resolve with timedOut:true (unless a complete marker already proved the
-  // command finished).
-  return runSshChild(spec, {
-    stdin, signal, timeoutMs, maxStdout, maxStderr, wipeStdin, onStdout: scanMarker, onStderr,
-    onClose: ({ transportCode, timedOut, settled, outChunks, errChunks, errHeadChunks, outTotal, errTotal, settle }) => {
-      if (settled) return
-      if (markerCode !== undefined) {
-        if (effectiveControlPersist(opts) > 0) recordMasterHealth(masterKey(opts))
-      } else {
-        invalidateMasterHealth()
-      }
-      // Decode once: a multi-byte character may straddle the outChunks/carry
-      // boundary, and decoding the halves separately would corrupt it.
-      const totalOutput = outTotal + (markerCode === undefined ? carry.length : 0)
-      let outBuf = Buffer.concat([...outChunks, carry])
-      if (totalOutput > maxStdout) {
-        // The retained tail may start inside a multi-byte character.
-        while (outBuf.length > 0 && (outBuf[0] & 0xc0) === 0x80) outBuf = outBuf.subarray(1)
-      }
-      const stdout = outBuf.toString('utf8')
-      const stderrInfo = decodeTail(errChunks, errTotal, maxStderr)
-      const stderr = stderrInfo.text
-      const stderrHead = Buffer.concat(errHeadChunks).toString('utf8')
-      const stdoutBytes = Buffer.byteLength(stdout, 'utf8')
-      const capTail = (text) => {
-        const bytes = Buffer.from(text, 'utf8')
-        if (bytes.length <= maxStdout) return text
-        let start = bytes.length - maxStdout
-        // Do not start inside a multi-byte character: U+FFFD expansion would
-        // push the re-encoded result above the byte cap.
-        while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start += 1
-        return bytes.subarray(start).toString('utf8')
-      }
-      let commandOutput = capTail(stdout)
-      if (markerCode !== undefined) commandOutput = commandOutput.replace(/\n$/, '')
-      const truncated = {
-        stdoutRawTruncated: totalOutput > maxStdout,
-        stdoutTruncated: totalOutput > maxStdout || stdoutBytes > maxStdout,
-        stderrRawTruncated: errTotal > maxStderr,
-        stderrTruncated: errTotal > maxStderr || stderrInfo.truncated,
-      }
-      if (timedOut) {
-        if (markerCode !== undefined) {
-          return settle.resolve({ code: markerCode, stdout: commandOutput, stderr, stderrHead, timedOut: false, ...truncated })
-        }
-        return settle.resolve({ code: null, stdout: commandOutput, stderr, stderrHead, timedOut: true, ...truncated })
-      }
-      if (transportCode !== 0) {
-        // Only ssh's own 255 is a client/transport failure; a remote command's
-        // nonzero exit or its own stderr phrase is not a host-key problem. A
-        // complete marker means the exit status came from the remote command.
-        const hostKey = transportCode === 255 && markerCode === undefined
-          && HOST_KEY_RE.test(`${stderrHead}\n${stderrInfo.rawText}`)
-        if (hostKey) clearSudoCacheOnHostKeyFailure(opts, `${stderrHead}\n${stderrInfo.rawText}`)
-        if (markerCode !== undefined) {
-          // The wrapper already reported the command's exit; a late transport
-          // failure must not turn a completed command into an error.
-          return settle.resolve({ code: markerCode, stdout: commandOutput, stderr, stderrHead, timedOut: false, ...truncated })
-        }
-        const detail = hostKey ? 'host key verification failed' : stderr.trim().split('\n').slice(-3).join('\n')
-        const error = new Error(`ssh transport failed (exit ${transportCode}): ${detail || '(no stderr)'}`)
-        if (hostKey) error.code = 'HOST_KEY_VERIFICATION_FAILED'
-        return settle.reject(error)
-      }
-      if (markerCode === undefined) {
-        return settle.reject(new Error(`remote run ended without exit marker: ${commandOutput.slice(-200)}`))
-      }
-      settle.resolve({ code: markerCode, stdout: commandOutput, stderr, stderrHead, ...truncated })
-    },
-  })
-}
-
 const MAX_CONTROL_OUTPUT = 64 * 1024
 
 /**
@@ -748,7 +637,7 @@ const MAX_CONTROL_OUTPUT = 64 * 1024
  * Resolves with { code, stdout, stderr }; throws only for an invalid op or a
  * control-directory setup failure.
  */
-export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false, signal } = {}) {
+export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false, signal, resolvedSocket } = {}) {
   if (op !== 'check' && op !== 'exit') throw new Error(`sshControl: unsupported operation "${op}"`)
   if (process.platform === 'win32') {
     return { code: 255, stdout: '', stderr: 'ControlMaster control operations are not supported on Windows' }
@@ -773,7 +662,11 @@ export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false
   }
   // -O operations only address an existing socket: ControlMaster is not used.
   // `--` ends option parsing before the destination.
-  const args = ['-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR', ...clientConfigArgs(), '-o', `ControlPath=${controlDir()}/%C`, ...portArgs(target), '-O', op, '--', target.ssh]
+  // The control operation resolves the same %C as the command path. Without
+  // the Tailscale session options a wildcard ProxyJump in ssh_config changes
+  // the hash, so -O would inspect a socket the commands never create.
+  const socket = resolvedSocket ?? `${controlDir()}/%C`
+  const args = ['-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR', ...clientConfigArgs(), ...sessionArgs(target), '-o', `ControlPath=${socket}`, ...hostNameArgs(target), ...portArgs(target), '-O', op, '--', target.ssh]
   return new Promise((resolve) => {
     const outChunks = []
     const errChunks = []
@@ -841,36 +734,39 @@ export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false
   })
 }
 
-/** Stable key for one ssh destination's master; all roots on a host share it. */
+/**
+ * Stable key for one ssh destination's master. Callers pass either an options
+ * object whose destination is `target` (sshExec) or a target object whose
+ * destination is `ssh` (sshControl); both must produce the same key.
+ */
 function masterKey(target) {
-  return `${controlDir()}\u0000${process.env.REMOTE_SSH_SSH_CONFIG_FILE ?? ''}\u0000${target.ssh ?? target.target}\u0000${target.port ?? ''}`
+  return `${controlDir()}\u0000${process.env.REMOTE_SSH_SSH_CONFIG_FILE ?? ''}\u0000${target.ssh ?? target.target}\u0000${target.hostName ?? ''}\u0000${target.port ?? ''}`
 }
 
-async function warmControlMaster(target, options) {
-  // Let OpenSSH resolve aliases, users, ports and ProxyJump exactly as it does
-  // for a real command. All MCP processes sharing this socket share its lock.
-  const spec = await sshSpawn({ target: target.ssh, port: target.port, controlPersist: target.controlPersist }, 'true')
+async function warmControlMaster(target) {
+  // One resolved socket for the probe, the stale check, and every command.
+  const spec = await sshSpawn({ target: target.ssh, hostName: target.hostName, port: target.port, backend: target.backend, controlPersist: target.controlPersist }, 'true')
   const stdout = await runSshG(spec, {
     timeoutMs: 10_000,
     accept: (out) => /^controlpath .+\r?\n/m.test(out),
   })
-  // Require a complete line: a truncated clean-close answer must not become a
-  // lock key that differs from sshControl's own ControlPath expansion.
   const socket = stdout.match(/^controlpath (.+)\r?\n/m)?.[1].trim()
   if (!socket || socket === 'none') throw new Error('OpenSSH did not resolve a reusable ControlPath')
   return withStoreLock(socket, async () => {
-    const existing = await sshControl(target, 'check', 10_000, { fresh: true })
+    const existing = await sshControl(target, 'check', 10_000, { fresh: true, resolvedSocket: socket })
     if (existing.code === 0) return { ok: true, mode: 'reused', detail: (existing.stderr || existing.stdout).trim() }
-    await removeStaleControlSocket(socket, existing)
-    return establishControlMaster(target, options)
-  }, { timeoutMs: 200_000 }) // Covers the headless probe plus terminal authentication.
+    await removeStaleControlSocket(target, socket, existing)
+    return establishControlMaster(target, socket)
+  }, { timeoutMs: 40_000 })
 }
 
 /** OpenSSH auto mode disables multiplexing when a dead socket is still present. */
-async function removeStaleControlSocket(socket, checked) {
-  // A timeout or an ambiguous transport error proves nothing about liveness.
-  // Only OpenSSH's own failed local socket connection justifies recovery.
+async function removeStaleControlSocket(target, socket, checked) {
   if (checked.code !== 255 || !/Control socket connect\([^\n]*\): (?:Connection refused|No such file or directory)/i.test(checked.stderr)) return
+  // Another process may have won the race and published a live master between
+  // the check and the unlink. Re-confirm before removing user-visible state.
+  const confirm = await sshControl(target, 'check', 10_000, { fresh: true, resolvedSocket: socket })
+  if (confirm.code === 0) return
   let info
   try {
     info = await lstat(socket)
@@ -878,8 +774,6 @@ async function removeStaleControlSocket(socket, checked) {
     if (error?.code === 'ENOENT') return
     throw error
   }
-  // The lock and the immediately preceding failed control check establish that
-  // no live master owns this pathname. Never follow links or remove user files.
   if (!info.isSocket()) {
     throw new Error(`SSH ControlPath exists but is not a Unix socket: ${socket}; remove it manually before reconnecting`)
   }
@@ -891,110 +785,45 @@ async function removeStaleControlSocket(socket, checked) {
 }
 
 /**
- * Ensure a ControlMaster exists for `target` before any remote command runs.
- *
- * Order of operations:
- *  1. reuse an already-running master;
- *  2. try one headless `ssh ... true` probe (BatchMode/agent) — on success the `ControlMaster=auto` transport leaves
- *     a master behind via ControlPersist;
- *  3. when `interactive` is true, open the temporary terminal so the user can
- *     type the key passphrase, then poll until the master appears.
- *
- * Concurrent callers share one in-flight warm-up per destination. The shared
- * warm-up runs on its OWN lifecycle: a caller's abort detaches only that
- * caller (the warm-up is never killed out from under the others), and when a
- * caller that may open a terminal finds a headless-only warm-up in flight,
- * it waits for it and starts an interactive warm-up of its own if the
- * headless one failed ("any caller needing interactivity gets interactivity").
- * A recent failed terminal attempt is replayed for 30s instead of opening
- * another terminal; a later `ssh -O check` success always wins and clears it.
- *
- * @param {object} target remote target
- * @param {object} [options]
- * @param {boolean} [options.interactive] open a terminal when headless auth fails (default true)
- * @param {AbortSignal} [options.signal]
- * @returns {Promise<{ ok: true, mode: 'reused'|'started'|'terminal'|'disabled', detail?: string }
- *         | { ok: false, mode: 'headless'|'terminal-unavailable'|'timeout'|'aborted'|'unexpected', error: string, detail?: string }>}
+ * Ensure a ControlMaster exists for target. All Tailscale authentication is
+ * non-interactive. Concurrent callers share one warm-up, and aborting one
+ * caller only detaches that caller from the shared result.
  */
 export async function ensureControlMaster(target, options = {}) {
-  const interactive = options.interactive !== false
   const signal = options.signal
   if (signal?.aborted) return { ok: false, mode: 'aborted', error: 'aborted' }
-
-  // ControlMaster sockets are not wired up on Windows; probing one on every
-  // call would only add a failing `ssh -O check` round trip. Tool calls still
-  // work with key/agent authentication (ControlMaster=no).
   if (process.platform === 'win32') {
-    return { ok: true, mode: 'disabled', detail: 'ControlMaster is not supported on Windows; each call uses key/agent authentication' }
+    return { ok: true, mode: 'disabled', detail: 'ControlMaster is not supported on Windows; each call uses a fresh SSH connection' }
   }
-
   if (effectiveControlPersist(target) <= 0) return { ok: true, mode: 'disabled', detail: 'ControlPersist is disabled' }
 
-  // A master from any source (previous session, manual connect) is the answer.
   let existing
   try {
     existing = await sshControl(target, 'check', 10_000, { signal })
   } catch (error) {
-    return { ok: false, mode: 'unexpected', error: String(error?.message ?? error) }
+    return { ok: false, mode: 'unexpected', error: String(error?.message ?? error), cause: error }
   }
   if (signal?.aborted || existing.aborted) return { ok: false, mode: 'aborted', error: 'aborted' }
-  if (existing.code === 0) {
-    recentWarmFailures.delete(masterKey(target))
-    return { ok: true, mode: 'reused', detail: existing.stdout.trim() }
-  }
+  if (existing.code === 0) return { ok: true, mode: 'reused', detail: existing.stdout.trim() }
 
   const key = masterKey(target)
-  for (;;) {
-    const inFlight = masterWarmers.get(key)
-    if (inFlight !== undefined) {
-      const result = await waitForWarm(inFlight.promise, signal)
-      if (result.mode === 'aborted' || inFlight.interactive || !interactive || result.ok) return result
-      // A headless-only warm-up failed, but THIS caller may open a terminal:
-      // drop the spent entry and loop to start an interactive warm-up.
-      if (masterWarmers.get(key) === inFlight) masterWarmers.delete(key)
-      continue
-    }
-
-    const now = Date.now()
-    for (const [candidate, entry] of recentWarmFailures) {
-      if (now - entry.at >= WARM_FAILURE_RETRY_MS) recentWarmFailures.delete(candidate)
-    }
-    const recent = recentWarmFailures.get(key)
-    if (recent !== undefined) return recent.result
-
-    // establishControlMaster deliberately receives NO caller signal: the
-    // shared warm-up must not be killed by one caller's abort.
-    const warm = { interactive, promise: undefined }
-    warm.promise = warmControlMaster(target, { interactive })
-      .catch((error) => ({
-        ok: false,
-        mode: 'unexpected',
-        error: String(error?.message ?? error),
-      }))
-      .then((result) => {
-        // Only a failed TERMINAL attempt is worth replaying: it avoids a burst
-        // of windows for the same bad credentials. A headless/transient failure
-        // never opened a window, so it must not suppress a timely retry.
-        if (!result.ok && interactive && (result.mode === 'timeout' || result.mode === 'terminal-unavailable')) {
-          recentWarmFailures.set(key, { at: Date.now(), result })
-        }
-        return result
-      })
-      .finally(() => {
-        // The task owns its registration until it settles, even if its first
-        // caller has already detached. Later callers must still join it.
-        if (masterWarmers.get(key) === warm) masterWarmers.delete(key)
-      })
-    masterWarmers.set(key, warm)
-    return waitForWarm(warm.promise, signal)
-  }
+  const inFlight = masterWarmers.get(key)
+  if (inFlight !== undefined) return waitForWarm(inFlight.promise, signal)
+  const warm = { promise: undefined }
+  warm.promise = warmControlMaster(target)
+    .catch((error) => ({
+      ok: false,
+      mode: 'unexpected',
+      error: String(error?.message ?? error),
+      cause: error,
+    }))
+    .finally(() => {
+      if (masterWarmers.get(key) === warm) masterWarmers.delete(key)
+    })
+  masterWarmers.set(key, warm)
+  return waitForWarm(warm.promise, signal)
 }
 
-/**
- * Await a shared warm-up promise. A caller's abort detaches only that caller
- * (resolving to the 'aborted' result); the warm-up itself keeps running for
- * the other callers.
- */
 function waitForWarm(promise, signal) {
   if (signal === undefined) return promise
   if (signal.aborted) return Promise.resolve({ ok: false, mode: 'aborted', error: 'aborted' })
@@ -1008,354 +837,27 @@ function waitForWarm(promise, signal) {
   })
 }
 
-async function establishControlMaster(target, { interactive }) {
+async function establishControlMaster(target, resolvedSocket) {
   const persist = effectiveControlPersist(target)
   if (persist <= 0) return { ok: true, mode: 'disabled' }
-
-  let headlessError = 'unknown ssh error'
   try {
-    // `ControlMaster=auto` in sshSpawn creates and keeps a master on success.
-    // sshExec's `target` field is the ssh DESTINATION STRING; passing the
-    // whole RemoteTarget object here made spawn stringify it to
-    // "[object Object]" and OpenSSH fail with
-    // "hostname contains invalid characters".
     await sshExec({
       target: target.ssh,
+      hostName: target.hostName,
       port: target.port,
+      backend: target.backend,
       command: 'true',
       controlPersist: persist,
+      resolvedSocket,
       timeoutMs: 20_000,
     })
     return { ok: true, mode: 'started' }
   } catch (error) {
-    headlessError = String(error?.message ?? error)
-  }
-
-  // Only an authentication-shaped failure is worth a terminal: popping a
-  // window for a dead host or a bad ssh alias would be noise.
-  const authHint = /permission denied|publickey|password|passphrase|authentication|no supported authentication|host key verification failed/i
-  // sshExec already clears the cache on a genuine ssh-255 host-key failure;
-  // matching the error text here would also catch a remote exit 1 that merely
-  // mentions the phrase.
-  if (!interactive || !authHint.test(headlessError)) {
     return {
       ok: false,
       mode: 'headless',
-      error: `automatic ssh connection failed for "${target.name}": ${headlessError}`,
+      error: `automatic SSH connection failed for "${target.name}": ${error?.message ?? String(error)}`,
+      cause: error,
     }
-  }
-
-  const opened = await openConnectTerminal(target)
-  try {
-    if (!opened.ok) {
-      return {
-        ok: false,
-        mode: 'terminal-unavailable',
-        error: `cannot open a terminal to authenticate "${target.name}": ${opened.error}`,
-        detail: headlessError,
-      }
-    }
-
-    // Same interactive-auth budget as the manual connect action.
-    const waitMs = connectTimeoutMs()
-    const wait = await waitForMaster(target, { timeoutMs: waitMs, exitFile: opened.exitFile })
-    if (!wait.ok) {
-      return {
-        ok: false,
-        mode: wait.exitCode === undefined ? 'timeout' : 'terminal-failed',
-        error: wait.exitCode !== undefined
-          ? `SSH authentication for "${target.name}" exited with code ${wait.exitCode} before creating a ControlMaster. Review the terminal error and retry; this is not a password timeout.`
-          : `temporary terminal opened (${opened.terminal}) but no ControlMaster appeared within ${Math.round(waitMs / 1000)}s. Type the password/passphrase in the terminal window. Last status: ${wait.detail || '(none)'}`,
-      }
-    }
-    return { ok: true, mode: 'terminal', detail: wait.detail }
-  } finally {
-    await opened.cleanup()
-  }
-}
-
-function sleepAbortable(ms, signal) {
-  if (signal?.aborted) return Promise.resolve()
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer)
-      resolve()
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    signal?.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-/** Poll `ssh -O check` until a master appears (or the deadline passes). */
-export async function waitForMaster(target, { timeoutMs = 70_000, intervalMs = 750, signal, exitFile } = {}) {
-  const deadline = Date.now() + timeoutMs
-  while (true) {
-    if (signal?.aborted) return { ok: false, detail: 'aborted' }
-    const r = await sshControl(target, 'check', 10_000, { fresh: true, signal })
-    if (signal?.aborted || r.aborted) return { ok: false, detail: 'aborted' }
-    if (r.code === 0) return { ok: true, detail: r.stdout.trim() }
-    if (exitFile !== undefined) {
-      try {
-        const raw = (await readFile(exitFile, 'utf8')).trim()
-        if (/^\d+$/.test(raw)) {
-          // Re-check once: `ssh -f` may have created the master right after
-          // our previous check and then exited 0.
-          const recheck = await sshControl(target, 'check', 10_000, { fresh: true, signal })
-          if (signal?.aborted || recheck.aborted) return { ok: false, detail: 'aborted' }
-          if (recheck.code === 0) return { ok: true, detail: recheck.stdout.trim() }
-          return { ok: false, exitCode: Number(raw), detail: (recheck.stderr || recheck.stdout).trim() }
-        }
-      } catch (error) {
-        if (error?.code !== 'ENOENT') throw error
-      }
-    }
-    if (Date.now() >= deadline) return { ok: false, detail: (r.stderr || r.stdout).trim() }
-    await sleepAbortable(Math.min(intervalMs, Math.max(1, deadline - Date.now())), signal)
-  }
-}
-
-/**
- * The command a temporary terminal runs to warm up the master:
- * ssh authenticates interactively in the terminal, then `-f` daemonizes it
- * (so the window closes) and ControlPersist keeps the connection alive.
- */
-export function buildConnectCommand(target) {
-  const seconds = effectiveControlPersist(target)
-  if (seconds <= 0) return undefined
-  const args = [
-    'ssh', '-T',
-    ...clientConfigArgs(),
-    ...SESSION_ARGS,
-    '-o', 'ConnectTimeout=20',
-    '-o', 'LogLevel=ERROR',
-    '-o', 'ControlMaster=yes',
-    '-o', `ControlPath=${controlDir()}/%C`,
-    '-o', `ControlPersist=${seconds}`,
-    '-o', 'BatchMode=no',
-    '-o', 'StrictHostKeyChecking=ask',
-    ...keepaliveArgs(),
-    '-f', '-N',
-    ...portArgs(target),
-    '--',
-    target.ssh,
-  ]
-  return args.map(shq).join(' ')
-}
-
-/** Split a REMOTE_SSH_TERMINAL override into argv (quotes and escapes supported). */
-function splitShellWords(s) {
-  const words = []
-  let cur = ''
-  let quote = null
-  let escaped = false
-  let hasWord = false
-  for (const ch of s) {
-    if (escaped === 'double') {
-      if (ch === '"' || ch === '\\') cur += ch
-      else cur += `\\${ch}`
-      escaped = false
-      continue
-    }
-    if (escaped) {
-      cur += ch
-      escaped = false
-      hasWord = true
-      continue
-    }
-    if (quote === "'") {
-      if (ch === "'") quote = null
-      else cur += ch
-      continue
-    }
-    if (quote === '"') {
-      if (ch === '"') {
-        quote = null
-        continue
-      }
-      if (ch === '\\' && process.platform !== 'win32') {
-        escaped = 'double'
-        continue
-      }
-      cur += ch
-      continue
-    }
-    if (ch === '\\' && process.platform !== 'win32') {
-      escaped = true
-      hasWord = true
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      hasWord = true
-      continue
-    }
-    if (ch === ' ' || ch === '\t') {
-      if (hasWord) {
-        words.push(cur)
-        cur = ''
-        hasWord = false
-      }
-      continue
-    }
-    cur += ch
-    hasWord = true
-  }
-  if (escaped) throw new Error('dangling backslash')
-  if (quote !== null) throw new Error('unterminated quote')
-  if (hasWord) words.push(cur)
-  return words
-}
-
-/** Resolve once: an unref'd child that has actually spawned. */
-function spawnDetached(bin, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { detached: true, stdio: 'ignore', env: { ...process.env, SSH_ASKPASS_REQUIRE: 'never' } })
-    let timer
-    let settled = false
-    const finish = (error) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      child.unref()
-      if (error) reject(error)
-      else resolve(bin)
-    }
-    child.once('error', finish)
-    child.once('exit', (code, signal) => finish(code === 0 ? undefined : new Error(`${bin} exited with ${signal ?? `exit code ${code}`}`)))
-    child.once('spawn', () => {
-      // ponytail: catch immediate launcher failures; the ControlMaster poll
-      // remains the proof of authentication if a GUI fails after this window.
-      timer = setTimeout(() => finish(), 500)
-    })
-  })
-}
-
-const LINUX_TERMINALS = [
-  { name: 'gnome-terminal', args: (cmd) => ['--window', '--', 'bash', '-lc', cmd] },
-  { name: 'konsole', args: (cmd) => ['--separate', '-e', 'bash', '-lc', cmd] },
-  { name: 'xfce4-terminal', args: (cmd) => ['--window', '-x', 'bash', '-lc', cmd] },
-  { name: 'mate-terminal', args: (cmd) => ['--window', '--', 'bash', '-lc', cmd] },
-  { name: 'x-terminal-emulator', args: (cmd) => ['-e', 'bash', '-lc', cmd] },
-  { name: 'xterm', args: (cmd) => ['-e', 'bash', '-lc', cmd] },
-  { name: 'kitty', args: (cmd) => ['bash', '-lc', cmd] },
-  { name: 'alacritty', args: (cmd) => ['-e', 'bash', '-lc', cmd] },
-  { name: 'wezterm', args: (cmd) => ['start', '--', 'bash', '-lc', cmd] },
-  { name: 'foot', args: (cmd) => ['bash', '-lc', cmd] },
-]
-
-/**
- * Interactive authentication wait budget in milliseconds. A positive safe
- * integer is clamped to 1000..150000; 0, negative, or non-numeric values use
- * the 150000 default (README-documented).
- */
-export function connectTimeoutMs(raw = process.env.REMOTE_SSH_CONNECT_TIMEOUT_MS) {
-  const value = Number(raw)
-  if (!Number.isSafeInteger(value) || value <= 0) return 150_000
-  return Math.min(150_000, Math.max(value, 1_000))
-}
-
-/**
- * Open a temporary terminal that runs an arbitrary shell command line; used
- * for OpenSSH authentication (buildConnectCommand) and for the sudo password
- * prompt. The command receives no secret in argv.
- * @returns {Promise<{ok: true, terminal: string} | {ok: false, error: string}>}
- */
-export async function runInTerminal(command) {
-  const override = process.env.REMOTE_SSH_TERMINAL
-  if (override !== undefined && override.trim() !== '') {
-    let parts
-    try { parts = splitShellWords(override.trim()) } catch (e) {
-      return { ok: false, error: `REMOTE_SSH_TERMINAL: ${e.message}` }
-    }
-    if (parts.length === 0) return { ok: false, error: 'REMOTE_SSH_TERMINAL is empty' }
-    try {
-      await spawnDetached(parts[0], [...parts.slice(1), command])
-      return { ok: true, terminal: parts[0] }
-    } catch (e) {
-      return { ok: false, error: `REMOTE_SSH_TERMINAL "${parts[0]}" failed to spawn: ${e.code ?? e.message}` }
-    }
-  }
-
-  if (process.platform === 'darwin') {
-    // Force bash so the command can rely on bash's `read` (the login shell may be zsh).
-    const script = `tell application "Terminal" to do script ${JSON.stringify(`bash -lc ${shq(command)}`)}`
-    try {
-      await spawnDetached('osascript', ['-e', script])
-      return { ok: true, terminal: 'Terminal.app' }
-    } catch (e) {
-      return { ok: false, error: `osascript failed to spawn: ${e.code ?? e.message}` }
-    }
-  }
-
-  if (process.platform === 'win32') {
-    return {
-      ok: false,
-      error: 'automatic terminal launch is not implemented for Windows — set REMOTE_SSH_TERMINAL to a command that opens a terminal and appends the shell command',
-    }
-  }
-
-  const tried = []
-  for (const term of LINUX_TERMINALS) {
-    try {
-      await spawnDetached(term.name, term.args(command))
-      return { ok: true, terminal: term.name }
-    } catch (e) {
-      tried.push(`${term.name} (${e.code ?? 'missing'})`)
-    }
-  }
-  return {
-    ok: false,
-    error: `no terminal emulator found (tried ${tried.join(', ')}). Set REMOTE_SSH_TERMINAL, e.g. REMOTE_SSH_TERMINAL='gnome-terminal -- bash -lc'`,
-  }
-}
-
-/**
- * Open a temporary terminal that connects `ssh` to `target` for interactive
- * authentication, using the same command-connection options as tool calls.
- * @returns {Promise<{ok: true, terminal: string} | {ok: false, error: string}>}
- */
-export async function openConnectTerminal(target) {
-  const command = buildConnectCommand(target)
-  if (command === undefined) {
-    return { ok: false, error: `ControlPersist is disabled for "${target.name}" (set controlPersist > 0 first)`, cleanup: async () => {} }
-  }
-  // Only the connect command needs the ControlMaster socket directory; the
-  // sudo password prompt uses its own private socket and must not fail just
-  // because the control directory is unavailable.
-  await ensureControlDir()
-  const dir = await mkdtemp(join(tmpdir(), 'remote-ssh-connect-'))
-  const exitTmp = join(dir, 'exit.tmp')
-  const exitFile = join(dir, 'exit')
-  try {
-    await chmod(dir, 0o700)
-    // A status file, not a log: preserve the terminal's normal SSH interaction
-    // without collecting authentication prompts or any user-entered secrets.
-    // Publish atomically and trap window-close/interrupt signals so closing the
-    // terminal reports promptly instead of waiting out the full connect timeout.
-    const monitored = [
-      '__remote_ssh_done=0',
-      '__remote_ssh_report() {',
-      '  if [ "$__remote_ssh_done" = 0 ]; then',
-      '    __remote_ssh_done=1',
-      `    printf '%s\\n' "$1" > ${shq(exitTmp)} 2>/dev/null && mv -f ${shq(exitTmp)} ${shq(exitFile)} 2>/dev/null || true`,
-      '  fi',
-      '}',
-      "trap '__remote_ssh_report 129; exit 129' HUP",
-      "trap '__remote_ssh_report 130; exit 130' INT",
-      "trap '__remote_ssh_report 143; exit 143' TERM",
-      `bash -c ${shq(command)}`,
-      '__remote_ssh_status=$?',
-      '__remote_ssh_report "$__remote_ssh_status"',
-      'exit "$__remote_ssh_status"',
-    ].join('\n')
-    const opened = await runInTerminal(monitored)
-    if (!opened.ok) await rm(dir, { recursive: true, force: true }).catch(() => {})
-    return { ...opened, exitFile, cleanup: () => rm(dir, { recursive: true, force: true }).catch(() => {}) }
-  } catch (error) {
-    await rm(dir, { recursive: true, force: true }).catch(() => {})
-    throw error
   }
 }

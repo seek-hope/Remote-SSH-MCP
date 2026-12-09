@@ -1,6 +1,6 @@
 ---- MODULE Sudo ----
 \* Formal model of the information-flow contract of the `sudo` tool
-\* (src/sudo.js) and its short-lived credential cache (src/sudocache.js).
+\* (src/sudo-password.js) and its short-lived credential cache (src/sudocache.js).
 \*
 \* Accepted channels for the password: the local terminal variable, the private
 \* local Unix socket that delivers it to the MCP process, the MCP process

@@ -3,8 +3,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmod, mkdir, readFile, readdir, stat, writeFile, symlink, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { makeReadTool, makeWriteTool, makeEditTool } from '../src/tools/files.js'
-import { makeBashTool, normalizeBashArgs } from '../src/tools/bash.js'
+import { makeReadTool, makeWriteTool, makeEditTool, makeCommandFixture } from './factories.mjs'
 import { installLocalSsh, installFakeSsh } from './helpers.mjs'
 
 const MiB = 1024 * 1024
@@ -28,6 +27,62 @@ test('read preserves newlines, empty files, blank lines, BOM and Unicode', async
     for (let i = 0; i < lines.length; i++) assert.ok(out.includes(`${i + 1}\t${lines[i]}`), out)
     assert.ok(!out.includes(`${total + 1}\t`), 'no phantom line')
   }
+}))
+
+test('file tools follow the parent of a linked directory on the selected host', async () => fixture(async ({ dir, read, edit, write }) => {
+  const actual = join(dir, 'releases')
+  await mkdir(join(actual, 'current'), { recursive: true })
+  await symlink(join(actual, 'current'), join(dir, 'active'))
+  const file_path = 'active/../notes.txt'
+  await writeFile(join(actual, 'notes.txt'), 'release notes')
+  await writeFile(join(dir, 'notes.txt'), 'workspace notes')
+  assert.match(await read.execute({ file_path }, {}), /1\trelease notes/)
+  await edit.execute({ file_path, old_string: 'notes', new_string: 'draft' }, {})
+  assert.equal(await readFile(join(actual, 'notes.txt'), 'utf8'), 'release draft')
+  await write.execute({ file_path, content: 'release final' }, {})
+  assert.equal(await readFile(join(actual, 'notes.txt'), 'utf8'), 'release final')
+  await assert.rejects(write.execute({ file_path: 'missing/../notes.txt', content: 'typo' }, {}), /No such file/)
+  assert.equal(await readFile(join(dir, 'notes.txt'), 'utf8'), 'workspace notes')
+}))
+
+test('file tools reject directory-only path spellings', async () => fixture(async ({ dir, read, edit, write }) => {
+  await writeFile(join(dir, 'notes.txt'), 'original')
+  for (const file_path of ['notes.txt/', 'notes.txt/.']) {
+    await assert.rejects(read.execute({ file_path }, {}), /directory/)
+    await assert.rejects(edit.execute({ file_path, old_string: 'original', new_string: 'next' }, {}), /directory/)
+    await assert.rejects(write.execute({ file_path, content: 'next' }, {}), /directory/)
+    assert.equal(await readFile(join(dir, 'notes.txt'), 'utf8'), 'original')
+  }
+}))
+
+test('read distinguishes an unterminated final line from a newline or a page break', async () => fixture(async ({ dir, read }) => {
+  const file_path = join(dir, 'notes.txt')
+  await writeFile(file_path, 'one\ntwo')
+  assert.doesNotMatch(await read.execute({ file_path, limit: 1 }, {}), /no newline/i)
+  assert.match(await read.execute({ file_path, offset: 2 }, {}), /<\/content>[\s\S]*no newline at end of file/i)
+  await writeFile(file_path, 'one\ntwo\n')
+  assert.doesNotMatch(await read.execute({ file_path, offset: 2 }, {}), /no newline/i)
+}))
+
+test('edit requires a unique starting position even for overlapping matches', async () => fixture(async ({ dir, edit }) => {
+  const file_path = join(dir, 'notes.txt')
+  await writeFile(file_path, 'banana')
+  const args = { file_path, old_string: 'ana', new_string: 'X' }
+  await assert.rejects(edit.execute(args, {}), /more specific/)
+  assert.equal(await readFile(file_path, 'utf8'), 'banana')
+  await edit.execute({ ...args, replace_all: true }, {})
+  assert.equal(await readFile(file_path, 'utf8'), 'bXna')
+}))
+
+test('edit with identical text keeps the existing file and reports no change', async () => fixture(async ({ dir, edit }) => {
+  const file_path = join(dir, 'notes.txt')
+  await writeFile(file_path, 'same')
+  const before = await stat(file_path, { bigint: true })
+  const message = await edit.execute({ file_path, old_string: 'same', new_string: 'same' }, {})
+  const after = await stat(file_path, { bigint: true })
+  assert.equal(after.ino, before.ino)
+  assert.equal(after.ctimeNs, before.ctimeNs)
+  assert.match(message, /unchanged/i)
 }))
 
 test('read validates the requested UTF-8 window instead of silently replacing invalid bytes', async () => fixture(async ({ dir, read }) => {
@@ -244,13 +299,21 @@ test('write and edit report an unknown commit outcome after a transport failure'
   }
 })
 
-test('run_in_background:false remains valid for foreground calls', () => {
-  assert.equal(normalizeBashArgs({ command: 'true', run_in_background: false }).action, 'run')
-  assert.throws(
-    () => normalizeBashArgs({ action: 'run', command: 'true', run_in_background: true }),
-    /requires action start/,
-  )
-})
+test('a post-commit edit response failure requires re-reading and is not retry-safe', async () => fixture(async ({ dir, write, edit }) => {
+  const file = join(dir, 'committed.txt')
+  await write.execute({ file_path: file, content: 'a' }, {})
+  process.env.FAKE_SSH_STDOUT_FULL = '1'
+  try {
+    await assert.rejects(edit.execute({ file_path: file, old_string: 'a', new_string: 'aa' }, {}), error => {
+      assert.equal(error.retrySafe, false)
+      assert.match(error.message, /outcome may be unknown/)
+      return true
+    })
+  } finally {
+    delete process.env.FAKE_SSH_STDOUT_FULL
+  }
+  assert.equal(await readFile(file, 'utf8'), 'aa')
+}))
 
 test('bash foreground returns a bounded page and persistent complete output', async () => {
   const fake = await installLocalSsh()
@@ -258,16 +321,25 @@ test('bash foreground returns a bounded page and persistent complete output', as
   const previousJobs = process.env.REMOTE_SSH_JOB_DIR
   process.env.REMOTE_SSH_JOB_DIR = join(dir, 'jobs')
   try {
-    const bash = makeBashTool({ ssh: 'h', name: 'fixture', root: dir, controlPersist: 0 })
+    const bash = makeCommandFixture({ ssh: 'h', name: 'fixture', root: dir, controlPersist: 0 })
     const out = await bash.execute({ command: 'cat', stdin: 'hello stdin' }, {})
     const id = out.match(/\[job_id: ([0-9a-f-]+)\]/)?.[1]
     assert.ok(id)
     assert.match(out, /hello stdin/)
-    assert.match(out, /status: completed; exit code: 0/)
+    let completed
+    for (let index = 0; index < 100; index++) {
+      completed = JSON.parse(await bash.execute({ action: 'output', job_id: id }, {}))
+      if (completed.status !== 'running') break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.equal(completed.status, 'completed')
+    assert.equal(completed.exit_code, 0)
     const big = await bash.execute({ command: 'head -c 65536 /dev/zero | tr "\\0" A', limit: 4 }, {})
     const bigId = big.match(/\[job_id: ([0-9a-f-]+)\]/)?.[1]
     assert.ok(bigId)
-    assert.match(big, /output continues/)
+    // A finished run returns the tail of its log: the diagnosis comes last.
+    assert.match(big, /AAAA\n\[job_id:/)
+    assert.match(big, /status: completed/)
     let full
     for (let i = 0; i < 100; i++) {
       full = JSON.parse(await bash.execute({ action: 'output', job_id: bigId, limit: 65536 }, {}))
@@ -284,10 +356,10 @@ test('bash foreground returns a bounded page and persistent complete output', as
 })
 
 test('bash rejects NUL and unpaired surrogates in commands and workdir', async () => {
-  const bash = makeBashTool({ ssh: 'offline', name: 'fixture', root: '/', controlPersist: 0 })
+  const bash = makeCommandFixture({ ssh: 'offline', name: 'fixture', root: '/', controlPersist: 0 })
   const signal = new AbortController().signal
   await assert.rejects(bash.execute({ command: 'echo \0' }, { signal }), /UTF-8/)
-  await assert.rejects(bash.execute({ command: 'echo \ud800', run_in_background: true }, { signal }), /surrogate|UTF-8/)
+  await assert.rejects(bash.execute({ command: 'echo \ud800', action: 'start' }, { signal }), /surrogate|UTF-8/)
   await assert.rejects(bash.execute({ command: 'true', workdir: 'bad\ud800' }, { signal }), /surrogate|UTF-8/)
 })
 

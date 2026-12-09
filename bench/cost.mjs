@@ -31,10 +31,10 @@ await import('node:fs/promises').then(({ writeFile }) => writeFile(config, 'Host
 process.env.REMOTE_SSH_SSH_CONFIG_FILE = config
 process.env.REMOTE_SSH_CONTROL_DIR = join(root, 'control')
 process.env.REMOTE_SSH_JOB_DIR = join(root, 'jobs')
-const target = { name: 'bench', ssh: 'bench', root, controlPersist: 60 }
+const target = { name: 'bench', backend: 'tailscale', node: 'bench', user: 'bench', workdir: root, allow_root: false }
 const targetsFile = join(root, 'targets.json')
 await import('node:fs/promises').then(({ writeFile }) => writeFile(targetsFile, JSON.stringify([target])))
-const measuredServer = createServer({ storeFile: targetsFile })
+const measuredServer = createServer({ storeFile: targetsFile, verifyEndpoint: async target => target })
 const measuredClient = new Client({ name: 'cost-bench', version: '1' })
 const [left, right] = InMemoryTransport.createLinkedPair()
 await measuredServer.connect(right)
@@ -43,11 +43,11 @@ const call = (name, args) => measuredClient.callTool({ name, arguments: args })
 const calls = []
 try {
   for (const [phase, name, args] of [
-    ['cold', 'bash', { command: 'printf hello' }],
-    ['warm', 'bash', { command: 'printf again' }],
-    ['warm', 'read', { file_path: 'bench.txt' }],
+    ['cold', 'ssh_bash', { target: 'bench', command: 'printf hello' }],
+    ['warm', 'ssh_bash', { target: 'bench', command: 'printf again' }],
+    ['warm', 'ssh_read', { target: 'bench', file_path: 'bench.txt' }],
   ]) {
-    if (name === 'read') await call('write', { file_path: 'bench.txt', content: 'hello\n' })
+    if (name === 'ssh_read') await call('ssh_write', { target: 'bench', file_path: 'bench.txt', content: 'hello\n' })
     const before = (await ssh.readLog()).length
     const started = performance.now()
     const result = await call(name, args)

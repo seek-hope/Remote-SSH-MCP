@@ -1,7 +1,7 @@
 {
   "name": "remote-ssh-mcp",
-  "version": "1.0.0",
-  "description": "MCP tools for remote workspaces over OpenSSH, with interactive terminal authentication.",
+  "version": "3.2.0",
+  "description": "Agent-first MCP tools for remote workspaces over Tailscale SSH and OpenSSH.",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -12,6 +12,7 @@
     "src/*.js",
     "src/*.py",
     "src/tools",
+    "skills",
     "README.md",
     "LICENSE"
   ],
@@ -25,11 +26,11 @@
     "node": "^22.0.0 || ^24.0.0 || ^26.0.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.4.0",
+    "@modelcontextprotocol/server": "2.5.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.4.0"
+    "@modelcontextprotocol/client": "2.5.0"
   },
   "overrides": {
     "cross-spawn": "^7.1.2"

@@ -61,7 +61,6 @@ expect_violation() {
 
 echo "########## verified protocols ##########"
 expect_pass Lock
-expect_pass Warmup
 expect_pass Jobs
 expect_pass Sudo
 
@@ -70,7 +69,6 @@ expect_violation LockHuskRace LockHuskRace MutualExclusion
 # Reachability guard for Lock.tla: a husk can be introduced by the environment,
 # so NoOwnedHusk is exercised on non-vacuous states.
 expect_violation Lock LockNoHusk NoHuskEver
-expect_violation Warmup WarmupNoDedup NoConcurrentTerminals
 expect_violation Jobs JobsUnsafe NoUnreadOutputLost
 expect_violation Sudo SudoLeak ObservableSecrecy
 

@@ -3,9 +3,15 @@
  * argv (when FAKE_SSH_LOG is set) and can emit controlled stdout/stderr so the
  * ssh layer can be exercised without a remote host.
  */
-import { mkdtemp, writeFile, chmod, rm, readFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, chmod, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
+import { publicTarget } from '../src/targets.js'
+
+export async function writeTargetStore(file, targets) {
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, JSON.stringify(targets.map(publicTarget)), { mode: 0o600 })
+}
 
 export function remoteCommand(argv) {
   const outer = argv.at(-1) || ''
@@ -102,14 +108,6 @@ if (argv.includes('-G') && process.env.FAKE_SSH_G_MODE === 'split-utf8') {
 const outer = argv.at(-1) || ''
 const encoded = outer.match(/printf %s ([A-Za-z0-9+/=]+) \\| base64 -d/)
 const wrapped = encoded ? Buffer.from(encoded[1], 'base64').toString('utf8') : outer
-// Optional: prove the password was piped to sudo's stdin without logging it.
-// Only the sudo invocation reads stdin, so other calls never block on it.
-const expect = process.env.FAKE_SSH_EXPECT_STDIN
-if (expect !== undefined && wrapped.includes('sudo -S')) {
-  let data = ''
-  try { data = fs.readFileSync(0, 'utf8') } catch {}
-  if (data.trim() !== expect) { fs.writeSync(2, 'fake ssh: unexpected stdin'); process.exit(7) }
-}
 // Selective failure: an exact option (for example -O) or a substring of the
 // wrapped remote command exits with FAKE_SSH_FAIL_EXIT. Do not search the
 // joined argv: a random temp path or hostname containing the same characters
@@ -150,7 +148,7 @@ if (process.env.FAKE_SSH_SPLIT_OUTPUT) {
   fs.writeSync(1, buf.subarray(15))
 }
 if (process.env.FAKE_SSH_MARK) {
-  // sshRun's marker is random per call and embedded in the wrapped command;
+  // A job/command wrapper's exit marker is random per call and embedded in the command;
   // echo that exact marker back so the exit code rides the expected line.
   const marker = wrapped.match(/__REMOTE_SSH_EXIT_[0-9a-f-]+__/)?.[0] || '__REMOTE_SSH_EXIT__'
   fs.writeSync(1, marker + process.env.FAKE_SSH_MARK + '\\n')
@@ -233,15 +231,6 @@ const { spawn } = require('node:child_process')
 const argv = process.argv.slice(2)
 if (process.env.FAKE_SSH_LOG) fs.appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify(argv) + '\\n')
 if (argv.includes('-G')) {
-  // One -G call fails: the first process to unlink the marker exits 1, so a
-  // test can run concurrent sudo calls with mixed resolved/unresolved identity.
-  const failFile = process.env.FAKE_SSH_G_FAIL_FILE
-  if (failFile) {
-    try {
-      fs.unlinkSync(failFile)
-      process.exit(1)
-    } catch {}
-  }
   const host = process.env.FAKE_SSH_IDENTITY_HOST || 'h'
   const user = process.env.FAKE_SSH_IDENTITY_USER || 'testuser'
   const port = process.env.FAKE_SSH_IDENTITY_PORT || '22'
@@ -250,11 +239,26 @@ if (argv.includes('-G')) {
   process.exit(0)
 }
 if (argv.includes('-O')) {
+  const delay = Number(process.env.FAKE_SSH_O_DELAY_MS || '0')
+  if (delay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay)
   // No reused master exists in the local fixture. Closing is idempotently
   // successful; checking reports the socket as absent.
   process.exit(argv.includes('exit') ? 0 : 255)
 }
-const child = spawn('python3', [${JSON.stringify(bridge)}, argv.at(-1)], { stdio: 'inherit' })
+const outer = argv.at(-1) || ''
+const encoded = outer.match(/printf %s ([A-Za-z0-9+/=]+) \\| base64 -d/)
+const wrapped = encoded ? Buffer.from(encoded[1], 'base64').toString('utf8') : outer
+const failMatch = process.env.FAKE_SSH_FAIL_MATCH
+if (failMatch && (argv.includes(failMatch) || wrapped.includes(failMatch))) {
+  if (process.env.FAKE_SSH_FAIL_STDERR) fs.writeSync(2, process.env.FAKE_SSH_FAIL_STDERR)
+  if (process.env.FAKE_SSH_HOLD_STDERR) {
+    const holder = spawn('sleep', ['2'], { stdio: ['ignore', 'ignore', 'inherit'] })
+    holder.unref()
+  }
+  process.exit(Number(process.env.FAKE_SSH_FAIL_EXIT || '1'))
+}
+const stdout = process.env.FAKE_SSH_STDOUT_FULL ? fs.openSync('/dev/full', 'w') : 'inherit'
+const child = spawn('python3', [${JSON.stringify(bridge)}, argv.at(-1)], { stdio: ['inherit', stdout, 'inherit'] })
 child.on('error', () => process.exit(1))
 child.on('close', (code) => process.exit(code ?? 1))
 `, { mode: 0o755 })
@@ -299,161 +303,6 @@ export async function installFakeTerminal({ password = 'fakepw', delayMs = 0 } =
       if (previousPassword === undefined) delete process.env.FAKE_TERMINAL_PASSWORD
       else process.env.FAKE_TERMINAL_PASSWORD = previousPassword
       await rm(dir, { recursive: true, force: true })
-    },
-  }
-}
-
-/**
- * A fake sudo for tests that execute the real remote wrapper locally
- * (installLocalSsh). It emulates the two v-modes and runs the command the
- * service asks sudo to run:
- *   - `-n -v` succeeds only with FAKE_SUDO_TICKET=1, or after a successful
- *     `-S -v` (tracked by a state file);
- *   - `-S -v` reads one password line and compared it with FAKE_SUDO_PASSWORD;
- *     FAKE_SUDO_SKIP_READ simulates NOPASSWD (success without reading);
- *   - `-n -- <argv>` execs the command.
- * FAKE_SUDO_POLICY makes every invocation a policy refusal.
- */
-const FAKE_SUDO = `#!/bin/bash
-logline="$*"
-printf '%s\\n' "\${logline//$'\\n'/ }" >> "$FAKE_SUDO_LOG"
-readflag=0; nflag=0; vflag=0
-for arg in "$@"; do
-  if [ "$arg" = "--" ]; then break; fi
-  case "$arg" in
-    -S) readflag=1 ;;
-    -n) nflag=1 ;;
-    -v) vflag=1 ;;
-  esac
-done
-# Timestamps are keyed by the parent shell, like sudo's no-tty fallback: the
-# state only matches within the same remote shell, never across SSH calls.
-# Per-parent files keep concurrent wrappers from clobbering each other.
-statefile="$FAKE_SUDO_STATE.$PPID"
-ticket() { [ -f "$statefile" ]; }
-if [ "\${FAKE_SUDO_POLICY:-0}" = 1 ]; then
-  printf 'sudo: user is not in the sudoers file.  This incident will be reported.\\n' >&2
-  exit 1
-fi
-if [ "\${FAKE_SUDO_CONFIG_ERROR:-0}" = 1 ]; then
-  printf 'sudo: error in /etc/sudo.conf, line 0: unknown option "broken"\\n' >&2
-  exit 1
-fi
-if [ "$vflag" = 1 ]; then
-  if [ "$readflag" = 1 ]; then
-    if [ "\${FAKE_SUDO_SKIP_READ:-0}" = 1 ]; then : > "$statefile"; exit 0; fi
-    if ! IFS= read -r pw; then printf 'sudo: no password read\\n' >&2; exit 1; fi
-    if [ "$pw" = "\${FAKE_SUDO_PASSWORD:-}" ]; then : > "$statefile"; exit 0; fi
-    printf 'sudo: 1 incorrect password attempt\\n' >&2
-    exit 1
-  fi
-  if ticket; then
-    if [ "\${FAKE_SUDO_NO_TICKET:-0}" = 1 ]; then printf 'sudo: a password is required\\n' >&2; exit 1; fi
-    exit 0
-  fi
-  if [ "\${FAKE_SUDO_FAIL_AFTER_PROBE:-0}" = 1 ]; then
-    counter="$FAKE_SUDO_STATE.count"
-    n=$(cat "$counter" 2>/dev/null || echo 0)
-    n=$((n + 1))
-    printf '%s' "$n" > "$counter"
-    if [ "$n" -gt 1 ]; then printf 'sudo: a password is required\\n' >&2; exit 1; fi
-  fi
-  if [ "\${FAKE_SUDO_TICKET:-0}" = 1 ]; then : > "$statefile"; exit 0; fi
-  printf 'sudo: a password is required\\n' >&2
-  exit 1
-fi
-  if [ "$nflag" = 1 ]; then
-    # A denied wrapper echoes the whole command line, including the marker
-    # tokens; the service must still report that the command never ran.
-    if [ "\${FAKE_SUDO_DENY_WRAPPER:-0}" = 1 ]; then
-      printf 'Sorry, user test is not allowed to execute '\''%s'\'' as root on host.\\n' "$*" >&2
-      exit 1
-    fi
-    # A command run needs NOPASSWD (the probe succeeded) or a ticket keyed to
-    # this parent. The latter is what a real ppid-keyed sudo checks, so an
-    # exec-optimized final sudo (different parent) fails this test.
-    if [ "\${FAKE_SUDO_TICKET:-0}" = 1 ] || ticket; then
-    # Optional noise before the inner bash prints START.
-    if [ -n "\${FAKE_SUDO_PRE_STDERR:-}" ]; then printf '%s' "$FAKE_SUDO_PRE_STDERR" >&2; fi
-    while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
-    if [ "$1" = "--" ]; then shift; fi
-    exec "$@"
-  fi
-  printf 'sudo: a password is required\\n' >&2
-  exit 1
-fi
-printf 'fake sudo: unsupported invocation: %s\\n' "$*" >&2
-exit 1
-`
-
-export async function installFakeSudo({
-  dir,
-  password = '',
-  ticket = false,
-  skipRead = false,
-  noTicket = false,
-  policy = false,
-  configError = false,
-  failAfterProbe = false,
-  denyWrapper = false,
-  preStderr = '',
-} = {}) {
-  const ownsDir = dir === undefined
-  const fakeDir = dir ?? await mkdtemp(join(tmpdir(), 'dsh-fake-sudo-'))
-  const bin = join(fakeDir, 'sudo')
-  const log = join(fakeDir, 'sudo.log')
-  const state = join(fakeDir, 'sudo.state')
-  await writeFile(bin, FAKE_SUDO)
-  await chmod(bin, 0o755)
-  await rm(state, { force: true })
-  await rm(`${state}.count`, { force: true })
-  const previous = {
-    PATH: process.env.PATH,
-    FAKE_SUDO_LOG: process.env.FAKE_SUDO_LOG,
-    FAKE_SUDO_STATE: process.env.FAKE_SUDO_STATE,
-    FAKE_SUDO_PASSWORD: process.env.FAKE_SUDO_PASSWORD,
-    FAKE_SUDO_TICKET: process.env.FAKE_SUDO_TICKET,
-    FAKE_SUDO_SKIP_READ: process.env.FAKE_SUDO_SKIP_READ,
-    FAKE_SUDO_NO_TICKET: process.env.FAKE_SUDO_NO_TICKET,
-    FAKE_SUDO_POLICY: process.env.FAKE_SUDO_POLICY,
-    FAKE_SUDO_CONFIG_ERROR: process.env.FAKE_SUDO_CONFIG_ERROR,
-    FAKE_SUDO_FAIL_AFTER_PROBE: process.env.FAKE_SUDO_FAIL_AFTER_PROBE,
-    FAKE_SUDO_DENY_WRAPPER: process.env.FAKE_SUDO_DENY_WRAPPER,
-    FAKE_SUDO_PRE_STDERR: process.env.FAKE_SUDO_PRE_STDERR,
-  }
-  process.env.PATH = `${fakeDir}${delimiter}${process.env.PATH ?? ''}`
-  process.env.FAKE_SUDO_LOG = log
-  process.env.FAKE_SUDO_STATE = state
-  process.env.FAKE_SUDO_PASSWORD = password
-  process.env.FAKE_SUDO_TICKET = ticket ? '1' : '0'
-  process.env.FAKE_SUDO_SKIP_READ = skipRead ? '1' : '0'
-  process.env.FAKE_SUDO_NO_TICKET = noTicket ? '1' : '0'
-  process.env.FAKE_SUDO_POLICY = policy ? '1' : '0'
-  process.env.FAKE_SUDO_CONFIG_ERROR = configError ? '1' : '0'
-  process.env.FAKE_SUDO_FAIL_AFTER_PROBE = failAfterProbe ? '1' : '0'
-  process.env.FAKE_SUDO_DENY_WRAPPER = denyWrapper ? '1' : '0'
-  process.env.FAKE_SUDO_PRE_STDERR = preStderr
-  return {
-    dir: fakeDir,
-    log,
-    state,
-    async readLog() {
-      try {
-        const raw = await readFile(log, 'utf8')
-        return raw.trim().split('\n').filter(Boolean)
-      } catch {
-        return []
-      }
-    },
-    async cleanup() {
-      for (const [name, value] of Object.entries(previous)) {
-        if (name === 'PATH') continue
-        if (value === undefined) delete process.env[name]
-        else process.env[name] = value
-      }
-      removePathEntry(fakeDir)
-      if (!process.env.PATH) process.env.PATH = previous.PATH ?? ''
-      if (ownsDir) await rm(fakeDir, { recursive: true, force: true })
     },
   }
 }

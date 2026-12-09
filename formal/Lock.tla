@@ -75,7 +75,7 @@ AgeGate ==
   /\ UNCHANGED <<pc, alive, lockPresent, lockHusk, lockOwner, lockAged,
                  gatePresent, gateHusk, gateOwner>>
 
-\* A legacy (pre-fix) artifact: an ownerless husk at a path that is currently
+\* A abandoned artifact: an ownerless husk at a path that is currently
 \* absent. It cannot overwrite a live lock/gate.
 CreateLockHusk ==
   /\ ~lockPresent
@@ -103,7 +103,7 @@ PublishAbsent(p) ==
   /\ pc' = [pc EXCEPT ![p] = "confirm"]
   /\ UNCHANGED <<alive, gatePresent, gateHusk, gateOwner, gateAged>>
 
-\* An abandoned empty husk (only legacy artifacts have no owner record) is
+\* An abandoned empty husk (only abandoned artifacts have no owner record) is
 \* replaced by the rename once it is past the grace period.
 PublishStaleHusk(p) ==
   /\ pc[p] = "pre" /\ alive[p] /\ ~GateLive
@@ -183,7 +183,7 @@ GatePublish(p) ==
   /\ pc' = [pc EXCEPT ![p] = "inGate"]
   /\ UNCHANGED <<alive, lockPresent, lockHusk, lockOwner, lockAged>>
 
-\* Replace an aged ownerless gate husk (legacy artifact) with our gate.
+\* Replace an aged ownerless gate husk (abandoned artifact) with our gate.
 GateReplaceHusk(p) ==
   /\ pc[p] = "recover" /\ alive[p]
   /\ gatePresent /\ gateHusk /\ gateAged
@@ -252,7 +252,7 @@ MutualExclusion == Cardinality(HeldProcs) <= 1
 \* SAFETY: at most one process holds the recovery gate.
 GateExclusion == Cardinality({p \in Procs : pc[p] = "inGate"}) <= 1
 
-\* The fix's key structural property: a husk (only ever a legacy artifact,
+\* The fix's key structural property: a husk (only ever a abandoned artifact,
 \* injected by the environment) never carries an owner record. The protocol
 \* never publishes a husk, because a lock is only published once its owner
 \* record is already inside the staging directory.

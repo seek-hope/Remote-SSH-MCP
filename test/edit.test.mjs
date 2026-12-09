@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { makeEditTool, hasBinaryContent } from '../src/tools/files.js'
+import { makeEditTool, hasBinaryContent } from './factories.mjs'
 
 const target = { ssh: 'h', name: 'h' }
 const exec = { signal: new AbortController().signal }

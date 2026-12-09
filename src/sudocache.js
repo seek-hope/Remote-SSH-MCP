@@ -2,7 +2,7 @@
  * sudocache.js — process-local, short-lived sudo password cache.
  *
  * The sudo password is typed by the user in a local terminal and delivered to
- * this process over a private Unix socket (src/sudo.js). It is then kept only
+ * this process over a private Unix socket (src/sudo-password.js). It is then kept only
  * in RAM, for at most REMOTE_SSH_SUDO_CACHE_MS milliseconds from the moment it
  * was entered. It is never written to a file, never logged, never serialized
  * into a tool result, and never placed in process argv; every cached copy is

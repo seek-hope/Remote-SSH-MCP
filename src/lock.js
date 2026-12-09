@@ -13,7 +13,7 @@
  *   - A lock with a valid owner record whose pid is ALIVE is never broken,
  *     no matter how old it is (a wedged holder surfaces as a bounded-wait
  *     timeout instead of a stolen lock).
- *   - A lock with no valid record (a legacy/abandoned husk) is broken only
+ *   - A lock with no valid record (an abandoned husk) is broken only
  *     after a short mtime grace; publish replaces such an empty husk atomically
  *     once aging has made it recoverable.
  *   - Breaking happens under the recovery gate `<store>.lock.recover`, which
@@ -43,10 +43,10 @@ import { randomUUID } from 'node:crypto'
 
 
 /**
- * Per-store-file mutation queue. add/update/remove each do a read-modify-write
- * on the store; serializing them on this queue (keyed by file path) prevents
- * concurrent writers in ONE process from clobbering each other's updates.
- * Cross-process exclusion is layered underneath it in withStoreLock.
+ * Per-file critical-section queue. Same-process callers for one path are
+ * serialized here; cross-process exclusion is layered underneath it in
+ * withStoreLock. The lock now guards connection setup and configuration
+ * readers as well as writers.
  */
 const storeQueues = new Map()
 
@@ -564,9 +564,9 @@ async function releaseStoreLock(handle) {
  * a promise queue (cheap, preserves ordering); the queued run then takes the
  * cross-process `<file>.lock` DIRECTORY, so writers in different MCP
  * processes cannot interleave their
- * read-modify-writes either. `fn` MUST re-read the store under the lock —
- * manage-core does, strictly. Resolves/rejects with fn's own result; the lock
- * is always released.
+ * read-modify-writes either. `fn` must re-check the shared state it acts on
+ * under the lock. Resolves/rejects with fn's own result; the lock is always
+ * released.
  * @param {string} file
  * @param {() => Promise<T>} fn
  * @param {{ timeoutMs?: number, graceMs?: number, retryMs?: number }} [opts]

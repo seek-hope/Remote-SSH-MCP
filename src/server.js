@@ -2,61 +2,146 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/server'
 import * as z from 'zod/v4'
-import { manageSchema, manageTargets, readyTarget, resolveTarget } from './manage.js'
-import { makeReadTool, makeWriteTool, makeEditTool } from './tools/files.js'
-import { makeBashTool } from './tools/bash.js'
-import { makeSudoTool } from './tools/sudo.js'
+import { discoverTargets, inspectTargets, listTargets, readyTarget, resolveTarget, verifyTargetEndpoint } from './registry.js'
+import { makeSshReadTool, makeSshWriteTool, makeSshEditTool } from './tools/workspace.js'
+import { makeSshGlobTool, makeSshGrepTool } from './tools/search.js'
+import { makeSshCommandTool, makeSshJobTool } from './tools/commands.js'
+import { checkArgs, defTextTool, structured, unwrapStructured } from './toolkit.js'
+import { errorResult, invalidArguments } from './errors.js'
 
-const targetArg = z.string().trim().min(1).describe('Target name from ssh_target. Required unless exactly one target is configured or REMOTE_SSH_DEFAULT_TARGET names the default.')
-const MCP_RESULT = Symbol('mcpResult')
-const resultOf = (value, extra) => {
-  if (value && typeof value === 'object' && value[MCP_RESULT]) {
-    const { [MCP_RESULT]: _, ...rest } = value
-    return rest
-  }
-  return { content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }], ...extra }
+const targetArg = { type: 'string', minLength: 1, description: 'Configured target name returned by ssh_targets. Required for every remote operation.' }
+const errorSchema = {
+  type: 'object',
+  properties: {
+    code: { type: 'string' }, message: { type: 'string' }, retry_safe: { type: 'boolean' },
+    recovery: { type: 'object', properties: { tool: { type: 'string' }, arguments: { type: 'object' } } },
+    details: { type: 'object' },
+  },
+  required: ['code', 'message', 'retry_safe'],
 }
-const toolResult = (value, extra) => ({ ...resultOf(value, extra), [MCP_RESULT]: true })
 
-export function createServer({ storeFile = process.env.REMOTE_SSH_TARGETS_FILE || join(homedir(), '.config', 'remote-ssh', 'targets.json') } = {}) {
-  storeFile = resolve(storeFile)
-  const server = new McpServer({ name: 'remote-ssh', version: '1.0.0' }, {
-    instructions: [
-      'Use ssh_target to manage hosts; omit target only for a sole configured target or REMOTE_SSH_DEFAULT_TARGET. Paths are remote, not a sandbox.',
-      'bash executes any command with the remote account permissions, including sudo; read/write/edit are reliable UTF-8 text shortcuts. Each command has a fresh shell and optional stdin, not an interactive TTY. Use find/grep through bash.',
-      'Every bash run/start returns job_id. For important work, pre-generate a fresh UUID job_id so a lost response can be recovered with output instead of rerunning. Use action output with next_offset for complete logs and action kill to stop a job. Check status and exit_code; has_more:false alone does not prove completion. cleanup:true permanently deletes a fully-read finished job; lost jobs cannot be cleaned up.',
-      'Use the sudo tool for password authentication: the password is entered locally, cached in memory at most 20 minutes and never accepted in tool arguments, logs or chat. Connection preparation precedes command timeouts. A bash timeout leaves the job running; a sudo timeout may leave the remote command running. Inspect remote state before retrying side effects.',
-    ].join('\n'),
+function makeSshTargetsTool(storeFile) {
+  const validate = args => {
+    const a = checkArgs('ssh_targets', args, { action: '?string', target: '?string' })
+    const action = a.action ?? 'list'
+    if (!['list', 'discover', 'status'].includes(action)) throw new Error('ssh_targets: action must be list, discover, or status')
+    if (action !== 'status' && a.target !== undefined) throw new Error(`ssh_targets: target applies only to action status`)
+    return { ...a, action }
+  }
+  return defTextTool({
+    name: 'ssh_targets',
+    description: 'Use first to list configured remote targets, discover Tailscale nodes, or inspect connection state. list reads local configuration without network access; discover reads tailscale status; status checks configured targets. Target management is performed in the local configuration file.',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        action: { enum: ['list', 'discover', 'status'], description: 'list (default), discover Tailscale nodes, or check connection/Tailscale status.' },
+        target: { type: 'string', description: 'Optional for status to inspect one configured target. Required by all other remote tools.' },
+      },
+      required: [],
+    },
+    output: {
+      store_file: { type: 'string' }, backend_state: { type: 'string' },
+      targets: { type: 'array', items: { type: 'object' } },
+      nodes: { type: 'array', items: { type: 'object' } },
+      configured_targets: { type: 'array', items: { type: 'object' } },
+      self: { type: 'object' },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    validate,
+    async execute(args, { signal }) {
+      const a = validate(args)
+      const result = a.action === 'discover'
+        ? await discoverTargets(storeFile, signal)
+        : a.action === 'status'
+          ? await inspectTargets(storeFile, a.target, signal)
+          : await listTargets(storeFile)
+      return structured(result)
+    },
   })
-  const register = (name, description, inputSchema, execute, readOnly = false) => {
-    server.registerTool(name, {
-      description, inputSchema,
-      annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true },
+}
+
+class RemoteSshServer extends McpServer {
+  createToolError(message) {
+    const value = /^(?:Input validation error|Invalid arguments)/.test(message)
+      ? errorResult(invalidArguments(message))
+      : errorResult(new Error(message))
+    return {
+      content: [{ type: 'text', text: JSON.stringify(value.error, null, 2) }],
+      structuredContent: value,
+      isError: true,
+    }
+  }
+}
+
+const instructions = [
+  'Use remote-ssh tools for every operation on a remote server, VM, SSH host, or Tailscale node, including discovery, search, file access, builds, tests, and jobs. Use local tools only for the local workspace.',
+  'Call ssh_targets when the target is unknown. Pass the returned target name explicitly to every remote call. Use ssh_glob/ssh_grep for discovery, ssh_read before ssh_edit, and ssh_bash for shell commands. Paths and commands execute remotely; each command starts a fresh non-interactive shell.',
+  'ssh_bash/ssh_root action="run" waits for completion up to timeout_ms (default 50000) and returns the tail of the log when the command finishes; action="start" detaches. Every command returns a persistent job: use ssh_job wait (default until="exit"; until="output" returns on new output) or output with next_offset, and check status and exit_code because has_more=false does not prove completion. Pass the same target and principal. Pre-generate a fresh UUID job_id for important side effects so a lost response can be recovered without rerunning.',
+  'Search skips dependency and cache directories such as node_modules and virtualenvs unless include_ignored is true.',
+  'Use ssh_root only when root privileges are required. Tailscale targets use the root Tailscale SSH identity; OpenSSH targets use a direct root account or non-interactive sudo -n. Root access is enabled unless a target sets allow_root: false; with it disabled, a target that logs in as root is refused for every tool. OpenSSH sudo passwords are entered once in a local terminal, verified, and cached in memory for 20 minutes. Complete the Tailscale authorization URL for AUTH_REQUIRED or the local terminal prompt for SUDO_AUTH_REQUIRED. Inspect job or file state before retrying uncertain side effects.',
+].join('\n')
+
+export function createServer({ storeFile = process.env.REMOTE_SSH_TARGETS_FILE || join(homedir(), '.config', 'remote-ssh', 'targets.json'), verifyEndpoint = verifyTargetEndpoint } = {}) {
+  storeFile = resolve(storeFile)
+  const server = new RemoteSshServer({ name: 'remote-ssh', version: '3.2.0' }, { instructions })
+
+  const register = (def, execute, { injectTarget = true } = {}) => {
+    const properties = { ...def.parameters.properties }
+    const required = [...(def.parameters.required ?? [])]
+    if (injectTarget) {
+      properties.target = targetArg
+      if (!required.includes('target')) required.push('target')
+      if (def.name === 'ssh_job') properties.principal = { enum: ['user', 'root'], description: 'Command identity returned in the job result; default user.' }
+    }
+    const parameters = { ...def.parameters, properties, required }
+    const output = {
+      type: 'object',
+      properties: { ok: { type: 'boolean' }, ...def.output, error: errorSchema },
+      required: ['ok'],
+    }
+    server.registerTool(def.name, {
+      title: def.name.replaceAll('_', ' '),
+      description: def.description,
+      inputSchema: z.fromJSONSchema(parameters),
+      outputSchema: z.fromJSONSchema(output),
+      annotations: { openWorldHint: true, ...(def.annotations ?? { readOnlyHint: false, destructiveHint: true }) },
     }, async (args, context) => {
       try {
-        return resultOf(await execute(args, context.mcpReq.signal))
+        const result = unwrapStructured(await execute(args, context.mcpReq.signal))
+        const value = { ok: true, ...result.value }
+        return { content: [{ type: 'text', text: result.text }], structuredContent: value }
       } catch (error) {
-        return { ...resultOf(error.message ?? String(error)), isError: true }
+        const value = errorResult(error)
+        return {
+          content: [{ type: 'text', text: JSON.stringify(value.error, null, 2) }],
+          structuredContent: value,
+          isError: true,
+        }
       }
     })
   }
-  register('ssh_target', 'List or manage SSH targets. add/update verify root and may open a terminal for authentication. remove only deletes configuration, not remote files or jobs. Changing ssh/port or disconnect clears cached sudo credentials; disconnect may interrupt other calls sharing its ControlMaster. No passwords are accepted or stored.', manageSchema,
-    (args, signal) => manageTargets(args, storeFile, signal))
 
-  for (const make of [makeReadTool, makeWriteTool, makeEditTool, makeBashTool, makeSudoTool]) {
-    const def = make({})
-    const parameters = { ...def.parameters, additionalProperties: false, properties: { ...def.parameters.properties, target: z.toJSONSchema(targetArg) }, required: def.parameters.required ?? [] }
-    for (const key of ['offset', 'limit']) if (parameters.properties[key]) parameters.properties[key] = { ...parameters.properties[key], type: 'integer' }
-    const schema = z.fromJSONSchema(parameters)
-    register(def.name, def.description, schema, async ({ target: name, ...args }, signal) => {
-      // Reject invalid tool arguments before resolving a host or opening a terminal.
-      def.validate?.(args)
-      const target = await resolveTarget(storeFile, name)
-      await readyTarget(target, signal)
-      // A sudo command that ran and returned nonzero has no persistent job to
-      // inspect later, so the MCP result explicitly marks the failure.
-      return make(target).execute(args, { signal }, toolResult)
-    }, def.name === 'read')
+  const targets = makeSshTargetsTool(storeFile)
+  register(targets, (args, signal) => {
+    try { targets.validate(args) } catch (error) { throw invalidArguments(error.message) }
+    return targets.execute(args, { signal })
+  }, { injectTarget: false })
+
+  const factories = [
+    makeSshGlobTool, makeSshGrepTool, makeSshReadTool, makeSshWriteTool, makeSshEditTool,
+    target => makeSshCommandTool(target, 'user'), target => makeSshCommandTool(target, 'root'), makeSshJobTool,
+  ]
+  for (const make of factories) {
+    const base = make({})
+    register(base, async (args, signal) => {
+      const { target: name, principal: requestedPrincipal, ...toolArgs } = args
+      const principal = base.name === 'ssh_root' ? 'root' : requestedPrincipal ?? 'user'
+      try { base.validate?.(toolArgs) } catch (error) { throw invalidArguments(error.message) }
+      const target = await resolveTarget(storeFile, name, principal)
+      const endpoint = await readyTarget(target, signal, verifyEndpoint)
+      const tool = make(endpoint)
+      return tool.execute(toolArgs, { signal })
+    })
   }
   return server
 }

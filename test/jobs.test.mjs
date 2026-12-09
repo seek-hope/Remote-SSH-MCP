@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { shq } from '../src/ssh.js'
-import { makeBashTool, remoteJob } from '../src/tools/bash.js'
+import { makeCommandFixture, remoteJob } from './factories.mjs'
 import { installLocalSsh } from './helpers.mjs'
 
 const exec = promisify(execFile)
@@ -120,7 +120,7 @@ test('job records reject symlinks, non-directories and FIFO logs without blockin
     await assert.rejects(call(jobId), /Refusing a non-directory job record/)
     await rm(join(root, jobId))
     await mkdir(join(root, jobId))
-    await writeFile(join(root, jobId, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 3 }))
+    await writeFile(join(root, jobId, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
     await symlink(outside, join(root, jobId, 'out'))
     await assert.rejects(call(jobId), /symbolic link|Too many levels/)
     await rm(join(root, jobId, 'out'))
@@ -216,7 +216,7 @@ test('job output keeps a UTF-8 character split at a page boundary', linux, async
     await mkdir(job, { recursive: true })
     const prefix = 'a'.repeat(65535)
     await writeFile(join(job, 'out'), prefix + '中' + 'tail')
-    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 3 }))
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
     await writeFile(join(job, 'exit'), '0')
     await writeFile(join(job, 'done'), '')
     const first = await call({ action: 'output', job_id, limit: 65536 })
@@ -262,7 +262,7 @@ test('job output preserves a UTF-8 character split at a running job current EOF'
     await mkdir(job, { recursive: true })
     const prefix = 'a'.repeat(65534)
     await writeFile(join(job, 'out'), Buffer.concat([Buffer.from(prefix), Buffer.from([0xe4])]))
-    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: process.pid, stamp, version: 3 }))
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: process.pid, stamp, version: 4 }))
     const first = await call({ action: 'output', job_id, limit: 65536 })
     assert.equal(first.status, 'running')
     assert.equal(first.output, prefix)
@@ -278,8 +278,8 @@ test('job output preserves a UTF-8 character split at a running job current EOF'
   }
 })
 
-test('a v2 job with an exit file stays completed and cleanable', linux, async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'remote-job-v2-'))
+test('an older job record is lost and refuses cleanup', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-older-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
   const job_id = randomUUID()
   const job = join(env.REMOTE_SSH_JOB_DIR, job_id)
@@ -291,13 +291,15 @@ test('a v2 job with an exit file stays completed and cleanable', linux, async ()
   try {
     await mkdir(job, { recursive: true })
     await writeFile(join(job, 'out'), 'old')
+    const { pid, stamp } = await identity(process.pid)
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid, stamp, version: 2 }))
+    await assert.rejects(call({ action: 'output', job_id, cleanup: true }), /requires a finished job/i)
     await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 2 }))
     await writeFile(join(job, 'exit'), '0')
     const out = await call({ action: 'output', job_id })
-    assert.equal(out.status, 'completed')
-    assert.equal(out.worker_missing, undefined)
-    const cleaned = await call({ action: 'output', job_id, cleanup: true })
-    assert.equal(cleaned.cleaned_up, true)
+    assert.equal(out.status, 'lost')
+    assert.equal(out.worker_missing, true)
+    await assert.rejects(call({ action: 'output', job_id, cleanup: true }), /lost job/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -316,7 +318,7 @@ test('bash output requires a limit that can advance over a multi-byte character'
   try {
     await mkdir(job, { recursive: true })
     await writeFile(join(job, 'out'), '😀x')
-    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 3 }))
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
     await writeFile(join(job, 'exit'), '0')
     await writeFile(join(job, 'done'), '')
     for (const limit of [1, 2, 3]) {
@@ -359,7 +361,7 @@ test('bash output keeps a partial trailing character pending for a lost job', li
   try {
     await mkdir(job, { recursive: true })
     await writeFile(join(job, 'out'), Buffer.from('😀').subarray(0, 3))
-    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 3 }))
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
     await writeFile(join(job, 'exit'), '0')
     const out = await call({ action: 'output', job_id, limit: 4 })
     assert.equal(out.status, 'lost')
@@ -371,7 +373,7 @@ test('bash output keeps a partial trailing character pending for a lost job', li
   }
 })
 
-test('a v3 job with an exit file but no done marker is lost and refuses cleanup', linux, async () => {
+test('a current job with an exit file but no done marker is lost and refuses cleanup', linux, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-job-nodone-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
   const job_id = randomUUID()
@@ -384,7 +386,7 @@ test('a v3 job with an exit file but no done marker is lost and refuses cleanup'
   try {
     await mkdir(job, { recursive: true })
     await writeFile(join(job, 'out'), 'x')
-    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 3 }))
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
     await writeFile(join(job, 'exit'), '0')
     const out = await call({ action: 'output', job_id })
     assert.equal(out.status, 'lost')
@@ -524,11 +526,11 @@ test('the background tool does not leak PYTHONUTF8 into the command', { skip: pr
   process.env.REMOTE_SSH_JOB_DIR = join(dir, 'jobs')
   const target = { ssh: 'h', name: 'h', root: dir, controlPersist: 0 }
   try {
-    const bash = makeBashTool(target)
+    const bash = makeCommandFixture(target)
     const command = 'python3 -c "import os; print(os.environ.get(\'PYTHONUTF8\', \'unset\'))"'
     const foreground = await bash.execute({ command }, {})
     assert.match(foreground, /^unset\n/)
-    const started = JSON.parse(await bash.execute({ command, run_in_background: true }, {}))
+    const started = JSON.parse(await bash.execute({ command, action: 'start' }, {}))
     let out
     for (let i = 0; i < 100; i++) {
       out = await remoteJob(target, { action: 'output', job_id: started.job_id, limit: 65536 }, new AbortController().signal)
@@ -644,7 +646,7 @@ test('age retention removes only old finished jobs', linux, async () => fixture(
     return job
   }
   const finished = await make(randomUUID(), { pid: 999999, stamp: '0', version: 4 }, { done: true, exit: true })
-  const running = await make(randomUUID(), { pid: process.pid, stamp, version: 3 })
+  const running = await make(randomUUID(), { pid: process.pid, stamp, version: 4 })
   const lost = await make(randomUUID(), { pid: 999999, stamp: '0', version: 4 })
   const result = await invoke({ action: 'start', command: 'true', workdir: dir })
   assert.equal(result.reclaimed_jobs, 1)
@@ -669,20 +671,77 @@ test('REMOTE_SSH_JOB_RETENTION_DAYS=0 disables age reaping', linux, async () => 
   assert.equal((await stat(job)).isDirectory(), true)
 }))
 
-test('foreground waiting returns once a complete result page is available', linux, async () => fixture(async ({ invoke, job_id, dir }) => {
+test('cleanup rejects skipped and beyond-EOF reads until the log is consumed contiguously', linux, async () => fixture(async ({ invoke, job_id, dir, env }) => {
+  const started = await invoke({ action: 'start', command: 'printf unread-output', workdir: dir, result_limit: 4, wait_ms: 1000 })
+  const record = join(env.REMOTE_SSH_JOB_DIR, job_id)
+  await until(async () => (await stat(join(record, 'done')).then(() => true, () => false)))
+  await assert.rejects(invoke({ action: 'output', offset: 999999, cleanup: true }), /offset exceeds/i)
+  assert.ok((await stat(record)).isDirectory())
+  await assert.rejects(invoke({ action: 'output', offset: 6, cleanup: true }), /contiguous read/i)
+  assert.ok((await stat(record)).isDirectory())
+  const read = await invoke({ action: 'output', offset: started.next_offset, limit: 65536 })
+  assert.equal(read.output, 'unread-output'.slice(started.next_offset))
+  const cleaned = await invoke({ action: 'output', offset: read.next_offset, cleanup: true })
+  assert.equal(cleaned.cleaned_up, true)
+}))
+
+test('failed cleanup is read-only and cannot hide later unread output', linux, async () => fixture(async ({ invoke, job_id, dir, env }) => {
+  const started = await invoke({ action: 'start', command: 'printf abcdef; sleep 30', workdir: dir, result_limit: 4, wait_ms: 1000 })
+  const record = join(env.REMOTE_SSH_JOB_DIR, job_id)
+  await until(async () => (await stat(join(record, 'out')).then(info => info.size === 6, () => false)))
+  await assert.rejects(invoke({ action: 'output', offset: started.next_offset, cleanup: true }), /finished job/i)
+  assert.equal(await readFile(join(record, 'read_state'), 'utf8'), '4')
+  await invoke({ action: 'kill' })
+  await assert.rejects(invoke({ action: 'output', offset: 6, cleanup: true }), /contiguous read/i)
+  assert.equal(await readFile(join(record, 'read_state'), 'utf8'), '4')
+  await invoke({ action: 'output', offset: 4, limit: 65536 })
+  assert.equal((await invoke({ action: 'output', offset: 6, cleanup: true })).cleaned_up, true)
+}))
+
+test('cleanup with unread pages does not advance the high-water mark', linux, async () => fixture(async ({ invoke, job_id, dir, env }) => {
+  await invoke({ action: 'start', command: 'printf 0123456789abcdef', workdir: dir, result_limit: 4, wait_ms: 1000 })
+  const record = join(env.REMOTE_SSH_JOB_DIR, job_id)
+  await until(async () => (await stat(join(record, 'done')).then(() => true, () => false)))
+  await assert.rejects(invoke({ action: 'output', offset: 4, limit: 4, cleanup: true }), /unread output/i)
+  assert.equal(await readFile(join(record, 'read_state'), 'utf8'), '4')
+}))
+
+test('foreground waiting returns first output for until=output and completion otherwise', linux, async () => fixture(async ({ invoke, job_id, dir }) => {
+  const long = await invoke({
+    action: 'start', job_id, workdir: dir,
+    command: 'printf x; sleep 30',
+    wait_ms: 300, result_limit: 4096,
+  })
+  assert.equal(long.status, 'running', 'a running job keeps its running status after the budget')
+  assert.equal(long.output, 'x')
+
+  // until=output returns on the first new byte; default until=exit keeps waiting.
+  let started = Date.now()
+  const early = await invoke({ action: 'wait', job_id, offset: 1, until: 'output', wait_ms: 200 })
+  assert.ok(Date.now() - started >= 150, 'until=output waits for the requested condition')
+  assert.equal(early.output, '')
+
+  started = Date.now()
+  const exit = await invoke({ action: 'wait', job_id, offset: 1, until: 'exit', wait_ms: 300 })
+  assert.ok(Date.now() - started >= 250, 'until=exit does not return on a quiet running job')
+  assert.equal(exit.status, 'running')
+
+  const killed = await invoke({ action: 'kill', job_id })
+  assert.equal(killed.status, 'killed')
+  assert.equal(killed.output.length, 1)
+  assert.equal(killed.has_more, false)
+}))
+test('a foreground run waits for completion and reports the exit code in one call', linux, async () => fixture(async ({ invoke, job_id, dir }) => {
   const started = Date.now()
   const result = await invoke({
     action: 'start', job_id, workdir: dir,
-    command: 'head -c 8192 /dev/zero | tr "\\0" A; sleep 30',
+    command: 'printf one; sleep 0.2; printf two',
     wait_ms: 5000, result_limit: 4096,
   })
-  assert.ok(Date.now() - started < 3000, 'did not wait for the full foreground budget')
-  assert.equal(result.status, 'running')
-  assert.equal(result.output.length, 4096)
-  const killed = await invoke({ action: 'kill', job_id })
-  assert.equal(killed.status, 'killed')
-  assert.equal(killed.output.length, 4, 'kill must not return an unrequested 16 KiB log page')
-  assert.equal(killed.has_more, true)
+  assert.ok(Date.now() - started >= 200)
+  assert.equal(result.status, 'completed')
+  assert.equal(result.exit_code, 0)
+  assert.equal(result.output, 'onetwo')
 }))
 
 test('foreground waiting returns after its budget but retains a killable job and stdin', linux, async () => {
@@ -721,8 +780,8 @@ test('the background helper ignores PYTHONPATH module shadowing', { skip: proces
   process.env.REMOTE_SSH_JOB_DIR = join(dir, 'jobs')
   const target = { ssh: 'h', name: 'h', root: dir, controlPersist: 0 }
   try {
-    const bash = makeBashTool(target)
-    const started = JSON.parse(await bash.execute({ command: 'true', run_in_background: true }, {}))
+    const bash = makeCommandFixture(target)
+    const started = JSON.parse(await bash.execute({ command: 'true', action: 'start' }, {}))
     assert.ok(started.job_id)
     let out
     for (let i = 0; i < 100; i++) {
@@ -764,7 +823,7 @@ test('invalid workdir surfaces OS error detail and cleans up the job directory',
   const missing = join(dir, 'does-not-exist')
   await assert.rejects(
     invoke({ action: 'start', job_id, workdir: missing, command: 'true' }),
-    /No such file|worker_error|failed to initialize/i,
+    /WORKDIR_INVALID.*does-not-exist/,
   )
   await assert.rejects(stat(join(env.REMOTE_SSH_JOB_DIR, job_id)), { code: 'ENOENT' })
 }))
@@ -794,7 +853,7 @@ test('duplicate job_id is reported even when total output budget is exhausted an
     // Duplicate job_id must still be diagnosed as existing rather than budget exhausted.
     await assert.rejects(
       call({ action: 'start', job_id: existingId, workdir: dir, command: 'true' }),
-      /__REMOTE_SSH_JOB_EXISTS__/,
+      /"code": "JOB_EXISTS"/,
     )
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -868,3 +927,59 @@ test('output exceeding the limit after kill was requested still records output_l
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('a foreground timeout gives the byte cursor even at the current end of output', linux, async () => fixture(async ({ dir, env, job_id, invoke }) => {
+  const ssh = await installLocalSsh()
+  const previous = process.env.REMOTE_SSH_JOB_DIR
+  process.env.REMOTE_SSH_JOB_DIR = env.REMOTE_SSH_JOB_DIR
+  try {
+    const bash = makeCommandFixture({ ssh: 'h', name: 'h', root: dir, controlPersist: 0 })
+    const result = await bash.execute({ job_id, timeout_ms: 250, command: 'printf 中; for ((i=0;i<300;i++)); do test -e finish && break; sleep 0.1; done; printf tail' }, {})
+    assert.match(result, /^中\n/)
+    assert.match(result, /status: running/)
+    assert.match(result, /offset=3\b/)
+    await writeFile(join(dir, 'finish'), '')
+    await until(async () => (await invoke({ action: 'output' })).status === 'completed')
+    assert.equal((await invoke({ action: 'output', offset: 3, cleanup: true })).output, 'tail')
+  } finally {
+    await writeFile(join(dir, 'finish'), '')
+    await invoke({ action: 'kill' }).catch(() => {})
+    if (previous === undefined) delete process.env.REMOTE_SSH_JOB_DIR
+    else process.env.REMOTE_SSH_JOB_DIR = previous
+    await ssh.cleanup()
+  }
+}))
+
+test('a detached descendant holding the output pipe lets the job finish, and kill reaches it', linux, async () => fixture(async ({ invoke, job_id, dir, env }) => {
+  // The shell exits at once; the setsid child leaves the job session and keeps
+  // the stdout pipe, so only the detach grace can end the job.
+  const started = await invoke({ action: 'start', job_id, workdir: dir, command: 'setsid sleep 30 & echo started', wait_ms: 4000, result_limit: 4096 })
+  assert.equal(started.status, 'completed')
+  assert.equal(started.exit_code, 0)
+  assert.equal(started.output, 'started\n')
+  assert.equal(started.output_detached, true)
+  assert.match(started.warning, /detached descendant/)
+  // Freezing the log must not consume the reservation for the whole run.
+  const next = randomUUID()
+  const second = await invoke({ action: 'start', job_id: next, workdir: dir, command: 'true', wait_ms: 3000 })
+  assert.equal(second.status, 'completed')
+  const cleaned = await invoke({ action: 'output', job_id, offset: started.next_offset, cleanup: true })
+  assert.equal(cleaned.cleaned_up, true)
+}))
+
+test('kill terminates a descendant that left the job session', linux, async () => fixture(async ({ invoke, job_id, dir }) => {
+  const started = await invoke({
+    action: 'start', job_id, workdir: dir, wait_ms: 300, result_limit: 4096,
+    command: 'setsid sleep 30 & echo $!; for ((i=0;i<40;i++)); do sleep 0.1; done',
+  })
+  assert.equal(started.status, 'running')
+  const escapee = Number(started.output.trim())
+  assert.ok(Number.isInteger(escapee))
+  const killed = await invoke({ action: 'kill', job_id })
+  assert.equal(killed.status, 'killed')
+  assert.equal(killed.exit_code, -15)
+  await until(async () => {
+    const info = await identity(escapee)
+    return !info || info.state === 'Z'
+  })
+}))

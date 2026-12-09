@@ -5,9 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { ensureControlMaster, sshControl, sshExec, sshRun } from '../src/ssh.js'
-import { manageTargets } from '../src/manage.js'
-import { saveTargetStore } from '../src/store.js'
+import { ensureControlMaster, sshControl, sshExec } from '../src/ssh.js'
 
 async function fixture(run) {
   const dir = await mkdtemp(join(tmpdir(), 'remote-ssh-health-'))
@@ -50,49 +48,47 @@ process.exit(0)
 }
 
 test('a verified master is reused without a duplicate control process during the short TTL', async () => fixture(async ({ target, checks }) => {
-  assert.equal((await ensureControlMaster(target, { interactive: false })).mode, 'reused')
+  assert.equal((await ensureControlMaster(target)).mode, 'reused')
   assert.equal(await checks(), 1)
-  assert.equal((await ensureControlMaster(target, { interactive: false })).mode, 'reused')
+  assert.equal((await ensureControlMaster(target)).mode, 'reused')
   assert.equal(await checks(), 1)
 }))
 
 test('a real command seeds the hint and a transport failure forces revalidation', async () => fixture(async ({ dir, target, checks }) => {
   await sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' })
-  assert.equal((await ensureControlMaster(target, { interactive: false })).mode, 'reused')
+  assert.equal((await ensureControlMaster(target)).mode, 'reused')
   assert.equal(await checks(), 0)
   await writeFile(join(dir, 'transport-error'), '')
   await writeFile(join(dir, 'broken'), '')
   await assert.rejects(sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }), /Connection closed/)
-  await ensureControlMaster(target, { interactive: false })
+  await ensureControlMaster(target)
   assert.ok(await checks() >= 2, 'both the outer check and the socket-lock recheck ran')
 }))
 
-test('a failed sshRun transport does not seed a health hint', async () => fixture(async ({ dir, target, checks }) => {
+test('a failed transport does not seed a health hint', async () => fixture(async ({ dir, target, checks }) => {
   await writeFile(join(dir, 'transport-error'), '')
   await writeFile(join(dir, 'broken'), '')
-  await assert.rejects(sshRun({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }), /Connection closed/)
-  const result = await ensureControlMaster(target, { interactive: false })
+  await assert.rejects(sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }), /Connection closed/)
+  const result = await ensureControlMaster(target)
   assert.equal(result.ok, false)
   assert.ok(await checks() >= 1, 'the next call had to verify the stale hint')
 }))
 
-test('status checks freshness while disconnect closes a master after reuse is disabled', async () => fixture(async ({ dir, target, checks }) => {
-  const file = join(dir, 'targets.json')
-  await saveTargetStore(file, [{ ...target, controlPersist: 0 }])
-  await ensureControlMaster(target, { interactive: false })
-  assert.equal((await manageTargets({ action: 'status', target: target.name }, file)).connected, true)
+test('fresh status and explicit disconnect use control operations directly', async () => fixture(async ({ dir, target, checks }) => {
+  await ensureControlMaster(target)
+  assert.equal((await sshControl(target, 'check', 20_000, { fresh: true })).code, 0)
   assert.equal(await checks(), 2, 'explicit status bypasses the hint')
-  await manageTargets({ action: 'disconnect', target: target.name }, file)
+  await sshControl(target, 'exit')
   const calls = (await readFile(join(dir, 'calls'), 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse)
   assert.equal(calls.filter(args => args.includes('-O') && args.includes('exit')).length, 1)
 }))
 
 test('zero disables the hint and invalid configuration fails without spawning ssh', async () => fixture(async ({ target, checks }) => {
   process.env.REMOTE_SSH_HEALTH_CACHE_MS = '0'
-  for (let i = 0; i < 2; i++) assert.equal((await ensureControlMaster(target, { interactive: false })).ok, true)
+  for (let i = 0; i < 2; i++) assert.equal((await ensureControlMaster(target)).ok, true)
   assert.equal(await checks(), 2)
   process.env.REMOTE_SSH_HEALTH_CACHE_MS = '-1'
-  const result = await ensureControlMaster(target, { interactive: false })
+  const result = await ensureControlMaster(target)
   assert.equal(result.ok, false)
   assert.match(result.error, /REMOTE_SSH_HEALTH_CACHE_MS/)
   assert.equal(await checks(), 2)
@@ -100,14 +96,14 @@ test('zero disables the hint and invalid configuration fails without spawning ss
 
 test('the health hint expires and explicit disconnect invalidates it', async () => fixture(async ({ target, checks }) => {
   process.env.REMOTE_SSH_HEALTH_CACHE_MS = '20'
-  assert.equal((await ensureControlMaster(target, { interactive: false })).mode, 'reused')
-  assert.equal((await ensureControlMaster(target, { interactive: false })).mode, 'reused')
+  assert.equal((await ensureControlMaster(target)).mode, 'reused')
+  assert.equal((await ensureControlMaster(target)).mode, 'reused')
   assert.equal(await checks(), 1)
   await delay(35)
-  assert.equal((await ensureControlMaster(target, { interactive: false })).mode, 'reused')
+  assert.equal((await ensureControlMaster(target)).mode, 'reused')
   assert.equal(await checks(), 2)
   await sshControl(target, 'exit')
-  await ensureControlMaster(target, { interactive: false })
+  await ensureControlMaster(target)
   assert.equal(await checks(), 3, 'disconnect forces a fresh outer check; the socket lock may reuse that proof')
 }))
 
@@ -116,12 +112,12 @@ test('concurrent healthy sshExec calls retain the health hint until a transport 
     sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }),
     sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }),
   ])
-  assert.equal((await ensureControlMaster(target, { interactive: false })).mode, 'reused')
+  assert.equal((await ensureControlMaster(target)).mode, 'reused')
   assert.equal(await checks(), 0, 'concurrent healthy calls preserve the warm health hint')
 
   await writeFile(join(dir, 'transport-error'), '')
   await writeFile(join(dir, 'broken'), '')
   await assert.rejects(sshExec({ target: target.ssh, controlPersist: target.controlPersist, command: 'true' }), /Connection closed/)
-  await ensureControlMaster(target, { interactive: false })
+  await ensureControlMaster(target)
   assert.ok(await checks() >= 1, 'transport failure invalidates the health hint')
 }))
