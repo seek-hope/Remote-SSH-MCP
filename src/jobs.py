@@ -255,10 +255,21 @@ child = None
 try:
     if not stop_requested:
         input_text = request.get('stdin') or ''
-        child = subprocess.Popen(['bash', str(command)], cwd=request['workdir'],
-                                 stdin=subprocess.PIPE if input_text else subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, umask=account_umask)
+        popen_options = dict(
+            cwd=request['workdir'],
+            stdin=subprocess.PIPE if input_text else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        if sys.version_info >= (3, 9):
+            popen_options['umask'] = account_umask
+        else:
+            # Python 3.6-3.8 (EL8 targets) lack Popen(umask=...). The worker
+            # has no threads before this fork, so preexec_fn is safe here.
+            def set_umask():
+                os.umask(account_umask)
+            popen_options['preexec_fn'] = set_umask
+        child = subprocess.Popen(['bash', str(command)], **popen_options)
         try:
             pipe_identity = os.readlink('/proc/self/fd/%d' % child.stdout.fileno())
         except OSError:
