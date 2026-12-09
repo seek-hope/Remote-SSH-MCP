@@ -258,6 +258,10 @@ def read_window(path, offset, limit, max_bytes=DEFAULT_READ_BYTES):
         returned += 1
     # Exact only when the scan reached EOF; large files report null.
     total = (newlines + int(bool(last) and last != b'\n')) if eof else None
+    # `eof` so far means the scan reached the end. A page that stopped at the
+    # line limit is not the end of the file, so derive it from the window.
+    if total is not None:
+        eof = offset + returned - 1 >= total
     try:
         decoded = body.decode('utf-8')
     except UnicodeDecodeError:

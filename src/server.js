@@ -30,7 +30,7 @@ function makeSshTargetsTool(storeFile) {
   }
   return defTextTool({
     name: 'ssh_targets',
-    description: 'Use first to list configured remote targets, discover Tailscale nodes, or inspect connection state. list reads local configuration without network access; discover reads tailscale status; status checks configured targets. Target management is performed in the local configuration file.',
+    description: 'Use first to list configured remote targets, discover Tailscale nodes, or inspect connection state. list reads local configuration without network access; discover reads tailscale status; status checks configured targets and applies the same endpoint verification as execution tools, reporting resolved for OpenSSH or endpoint_error when a target would be refused. Target management is performed in the local configuration file.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -76,14 +76,14 @@ class RemoteSshServer extends McpServer {
 const instructions = [
   'Use remote-ssh tools for every operation on a remote server, VM, SSH host, or Tailscale node, including discovery, search, file access, builds, tests, and jobs. Use local tools only for the local workspace.',
   'Call ssh_targets when the target is unknown. Pass the returned target name explicitly to every remote call. Use ssh_glob/ssh_grep for discovery, ssh_read before ssh_edit, and ssh_bash for shell commands. Paths and commands execute remotely; each command starts a fresh non-interactive shell.',
-  'ssh_bash/ssh_root action="run" waits for completion up to timeout_ms (default 50000) and returns the tail of the log when the command finishes; action="start" detaches. Every command returns a persistent job: use ssh_job wait (default until="exit"; until="output" returns on new output) or output with next_offset, and check status and exit_code because has_more=false does not prove completion. Pass the same target and principal. Pre-generate a fresh UUID job_id for important side effects so a lost response can be recovered without rerunning.',
+  'ssh_bash/ssh_root action="run" waits for completion up to timeout_ms (default 50000) and returns the tail of the log when the command finishes; action="start" detaches. Every command returns a persistent job: use ssh_job wait (default until="exit"; until="output" returns on new output) or output with next_offset, and check status and exit_code because has_more=false does not prove completion. If a run result reports read_offset below next_offset, page from read_offset before cleanup. Pass the same target and principal. Pre-generate a fresh UUID job_id for important side effects so a lost response can be recovered without rerunning.',
   'Search skips dependency and cache directories such as node_modules and virtualenvs unless include_ignored is true.',
   'Use ssh_root only when root privileges are required. Tailscale targets use the root Tailscale SSH identity; OpenSSH targets use a direct root account or non-interactive sudo -n. Root access is enabled unless a target sets allow_root: false; with it disabled, a target that logs in as root is refused for every tool. OpenSSH sudo passwords are entered once in a local terminal, verified, and cached in memory for 20 minutes. Complete the Tailscale authorization URL for AUTH_REQUIRED or the local terminal prompt for SUDO_AUTH_REQUIRED. Inspect job or file state before retrying uncertain side effects.',
 ].join('\n')
 
 export function createServer({ storeFile = process.env.REMOTE_SSH_TARGETS_FILE || join(homedir(), '.config', 'remote-ssh', 'targets.json'), verifyEndpoint = verifyTargetEndpoint } = {}) {
   storeFile = resolve(storeFile)
-  const server = new RemoteSshServer({ name: 'remote-ssh', version: '3.2.0' }, { instructions })
+  const server = new RemoteSshServer({ name: 'remote-ssh', version: '3.2.1' }, { instructions })
 
   const register = (def, execute, { injectTarget = true } = {}) => {
     const properties = { ...def.parameters.properties }

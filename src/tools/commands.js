@@ -34,8 +34,8 @@ const JOB_CODES = {
   JOB_BUDGET_EXHAUSTED: 'JOB_BUDGET_EXHAUSTED',
   REMOTE_CONFIG_INVALID: 'REMOTE_CONFIG_INVALID',
 }
-/** Codes that prove the job record may exist even though the call failed. */
-const JOB_MAY_EXIST = new Set(['JOB_EXISTS', 'JOB_BUDGET_EXHAUSTED', 'JOB_START_FAILED', 'OFFSET_OUT_OF_RANGE', 'JOB_RECORD_INVALID', 'JOB_STATE_UNAVAILABLE', 'JOB_NOT_CLEANABLE', 'JOB_NOT_FOUND'])
+/** A failure after the helper committed, or an ID collision, leaves a record. */
+const jobRecordMayExist = helper => helper.code === 'JOB_EXISTS' || helper.committed === true
 /** The wrapper's own sudo-stage exit codes. */
 const SUDO_AUTH_EXIT = 97
 const SUDO_TICKET_EXIT = 96
@@ -154,9 +154,21 @@ function sudoFailure(error, target) {
   if (code === SUDO_AUTH_EXIT) {
     return new ToolError('SUDO_AUTH_REQUIRED', `sudo on "${target.name}" requires authentication. Complete the local terminal password prompt or configure an appropriate NOPASSWD rule. No job was started.`, { retrySafe: true, cause: error })
   }
-  const lines = String(error?.message ?? '').split('\n').filter(line => line.startsWith('sudo: '))
-  if (!lines.length) return undefined
-  const detail = lines.at(-1).replace(/^sudo: /, '')
+  // sshExec prefixes remote stderr with its own diagnosis, so a sudo line can
+  // follow other text on the same line. Take the last `sudo:` fragment.
+  const details = []
+  for (const line of String(error?.message ?? '').split('\n')) {
+    const at = line.lastIndexOf('sudo: ')
+    if (at !== -1) details.push(line.slice(at + 6))
+  }
+  if (!details.length) return undefined
+  const detail = details.at(-1)
+  // The wrapper checked the ticket first, so this means it vanished between
+  // that check and the command (a concurrent sudo -k, or timestamp_timeout=0).
+  // Nothing ran yet: this is the same auth request, and it is safe to retry.
+  if (/a password is required|no tty present|a terminal is required/i.test(detail)) {
+    return new ToolError('SUDO_AUTH_REQUIRED', `sudo on "${target.name}" no longer holds a credential: ${detail}. Complete the local terminal password prompt or configure an appropriate NOPASSWD rule. No job was started.`, { retrySafe: true, cause: error })
+  }
   if (/may not run sudo|not in the sudoers file|is not in sudoers|not allowed to execute/i.test(detail)) {
     return new ToolError('SUDO_DENIED', `sudo on "${target.name}" rejected the remote account: ${detail}`, { retrySafe: true, cause: error })
   }
@@ -169,24 +181,46 @@ async function remoteJobWithSudo(target, request, signal, timeoutMs) {
   } catch (error) {
     const failure = sudoFailure(error, target)
     if (failure?.code !== 'SUDO_AUTH_REQUIRED' || !failure.retrySafe) throw error
-    const acquired = await obtainPassword(target, {
+    const identity = `${target.resolved_host ?? target.ssh}\0${target.remote_user ?? ''}\0${target.resolved_port ?? target.port ?? 22}`
+    const prompt = () => obtainPassword(target, {
       ttlMs: sudoCacheTtlMs(),
       promptTimeoutMs: 150_000,
-      identity: `${target.resolved_host ?? target.ssh}\0${target.remote_user ?? ''}\0${target.resolved_port ?? target.port ?? 22}`,
+      identity,
       signal,
       validate: (password, validationSignal) => verifySudoPassword(target, password, validationSignal),
     })
-    if (!acquired.ok) {
-      throw new ToolError('SUDO_AUTH_REQUIRED', `sudo authentication for "${target.name}" failed: ${acquired.error}. No job was started.`, { retrySafe: true })
-    }
-    try {
-      return await remoteJob(target, request, signal, timeoutMs, acquired.password)
-    } catch (error) {
-      // A rejected password must not keep satisfying later calls.
-      if (error?.transportCode === SUDO_AUTH_EXIT) dropCachedSudoPassword(sudoCacheKey(target), acquired.token)
-      throw error
-    } finally {
-      acquired.password.fill(0)
+    let acquired = await prompt()
+    for (let attempt = 0; ; attempt += 1) {
+      if (!acquired.ok) {
+        throw new ToolError('SUDO_AUTH_REQUIRED', `sudo authentication for "${target.name}" failed: ${acquired.error}. No job was started.`, { retrySafe: true })
+      }
+      const credential = acquired
+      try {
+        // remoteJob wipes the buffer it receives, so hand it a copy: the
+        // credential must survive one retry within this call.
+        const result = await remoteJob(target, request, signal, timeoutMs, Buffer.from(credential.password))
+        credential.password.fill(0)
+        return result
+      } catch (error) {
+        const failure = sudoFailure(error, target)
+        const authAgain = failure?.code === 'SUDO_AUTH_REQUIRED' && failure.retrySafe
+        if (authAgain && error?.transportCode === SUDO_AUTH_EXIT) {
+          // A rejected password must not keep satisfying later calls.
+          dropCachedSudoPassword(sudoCacheKey(target), credential.token)
+        }
+        // One retry recovers a credential that vanished between the ticket
+        // check and the command. A cached password must be replaced (it may
+        // have been rotated); a password entered in this call is reused.
+        if (authAgain && attempt === 0) {
+          if (credential.source === 'cache') {
+            credential.password.fill(0)
+            acquired = await prompt()
+          }
+          continue
+        }
+        credential.password.fill(0)
+        throw error
+      }
     }
   }
 }
@@ -220,7 +254,7 @@ export function makeSshCommandTool(target, principal = 'user') {
   return defTextTool({
     name,
     description: principal === 'root'
-      ? 'Use only when root privileges are required. Tailscale targets use the root Tailscale SSH identity; OpenSSH targets use a direct root account or non-interactive sudo -n after a sudo -n -v preflight. OpenSSH sudo passwords are entered once in a local terminal and cached in memory for 20 minutes. Every invocation returns a persistent job; use ssh_job with principal="root".'
+      ? 'Use only when root privileges are required. Tailscale targets use the root Tailscale SSH identity; OpenSSH targets use a direct root account, an existing sudo -n ticket, or a password entered once in a local terminal and cached in memory for 20 minutes. Every invocation returns a persistent job; use ssh_job with principal="root".'
       : 'Use for shell commands, builds, tests, and programs on a remote SSH target. Use ssh_glob/ssh_grep for file discovery. action run waits for completion or timeout; start detaches. Every invocation returns a persistent job for ssh_job.',
     parameters: {
       type: 'object', additionalProperties: false,
@@ -230,7 +264,7 @@ export function makeSshCommandTool(target, principal = 'user') {
         workdir: { type: 'string', description: 'Remote working directory; defaults to the configured target workdir.' },
         timeout_ms: { type: 'integer', minimum: 1, maximum: 600000, description: 'For run, how long to wait for completion; default 50000. The job keeps running after a timeout.' },
         stdin: { type: 'string', description: 'Optional UTF-8 input, sent then closed; maximum 4 MiB.' },
-        limit: { type: 'integer', minimum: 4, maximum: 65536, description: 'Output page bytes in the first response; default 16384.' },
+        limit: { type: 'integer', minimum: 4, maximum: 65536, description: 'Output page bytes in the first response; default 16384. A finished run then returns the last limit bytes, or a page from read_offset when the remaining log fits, so cleanup stays reachable.' },
         tail: { type: 'boolean', description: 'For run, return the last limit bytes instead of the first page once the job has finished; default true.' },
         job_id: { type: 'string', description: 'Optional fresh UUID generated before the call for recovery after a lost response.' },
       },
@@ -254,8 +288,15 @@ export function makeSshCommandTool(target, principal = 'user') {
           result_limit: a.action === 'start' ? 4 : limit,
         }, signal, waitMs + 30_000)
         if (a.action === 'run' && a.tail !== false && result.status !== 'running' && result.status !== 'started') {
-          const start = Math.max(0, (result.log_bytes ?? 0) - limit)
-          if (start > 0) {
+          const logBytes = result.log_bytes ?? 0
+          const readOffset = result.read_offset ?? 0
+          // Prefer a page that runs from the contiguous cursor to the end: it
+          // still shows the diagnosis at the tail and leaves no unread gap, so
+          // cleanup stays reachable. A larger gap falls back to the last page
+          // and the caller pages on from read_offset.
+          const start = logBytes <= limit ? 0
+            : logBytes - readOffset <= limit ? readOffset : logBytes - limit
+          if (logBytes > readOffset && (result.next_offset ?? 0) < logBytes) {
             result = await remoteJobWithSudo(target, {
               action: 'output', job_id: jobId, offset: start, limit,
             }, signal, 120_000)
@@ -267,7 +308,7 @@ export function makeSshCommandTool(target, principal = 'user') {
         if (privilegedError) throw privilegedError
         const helper = helperFailure(error)
         if (helper !== undefined) {
-          const maybeStarted = JOB_MAY_EXIST.has(helper.code) && helper.code !== 'JOB_NOT_FOUND'
+          const maybeStarted = jobRecordMayExist(helper)
           throw helperFailureError(helper, {
             codes: JOB_CODES,
             ...(maybeStarted
@@ -305,19 +346,19 @@ export function makeSshJobTool(target) {
     const paging = ['offset', 'limit'].filter(key => a[key] !== undefined)
     if (a.action === 'kill' && paging.length) throw new Error('kill accepts only target, principal, action, and job_id')
     if (a.action !== 'wait' && a.timeout_ms !== undefined) throw new Error('timeout_ms applies only to action wait')
-    if (a.action === 'cleanup' && a.offset === undefined) throw new Error('cleanup requires the final offset returned by a completed output read')
+    if (a.action === 'cleanup' && a.offset === undefined) throw new Error('cleanup requires the final offset returned by a completed output read (read_offset when a run tail skipped bytes)')
     if (a.action !== 'wait' && a.until !== undefined) throw new Error('until applies only to action wait')
     return { ...a, job_id: a.job_id.toLowerCase() }
   }
   return defTextTool({
     name: 'ssh_job',
-    description: 'Use to manage a job returned by ssh_bash or ssh_root. output reads a page; wait blocks until completion, or until new output with until="output"; kill terminates the job process group and anything still holding its output; cleanup deletes a fully read finished job. Pass the same target and principal as the command. has_more=false does not prove completion.',
+    description: 'Use to manage a job returned by ssh_bash or ssh_root. output reads a page; wait blocks until completion, or until new output with until="output"; kill terminates the job process group and anything still holding its output; cleanup deletes a fully read finished job. When a run returned read_offset below next_offset, page from read_offset (not next_offset) before cleanup. Pass the same target and principal as the command. has_more=false does not prove completion.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
         action: { enum: ['output', 'wait', 'kill', 'cleanup'], description: 'Read, wait, terminate, or delete a fully read finished job.' },
         job_id: { type: 'string', description: 'UUID returned by ssh_bash or ssh_root.' },
-        offset: { type: 'integer', minimum: 0, description: 'Output byte offset; pass next_offset. Required for cleanup to prove the final read position.' },
+        offset: { type: 'integer', minimum: 0, description: 'Output byte offset; pass next_offset for output pages and read_offset for cleanup when a run tail skipped bytes.' },
         limit: { type: 'integer', minimum: 4, maximum: 65536, description: 'Output page bytes; default 16384.' },
         timeout_ms: { type: 'integer', minimum: 1, maximum: 600000, description: 'For wait, maximum wait for the requested condition; default 50000.' },
         until: { enum: ['exit', 'output'], description: 'For wait: exit (default) waits for completion; output returns on new output.' },

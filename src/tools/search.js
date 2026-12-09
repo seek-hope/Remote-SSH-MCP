@@ -10,6 +10,7 @@ const SEARCH_CODES = {
   NOT_A_DIRECTORY: 'NOT_A_DIRECTORY',
   PERMISSION_DENIED: 'PERMISSION_DENIED',
   REGEX_INVALID: 'REGEX_INVALID',
+  SEARCH_FAILED: 'SEARCH_FAILED',
   SEARCH_RESULT_TOO_LARGE: 'SEARCH_RESULT_TOO_LARGE',
 }
 
@@ -127,7 +128,7 @@ export function makeSshGrepTool(target) {
   }
   return defTextTool({
     name: 'ssh_grep',
-    description: 'Use to search UTF-8 file contents on a remote SSH target with a POSIX Extended Regular Expression. Set fixed_strings for a literal search and glob to limit files. Binary, invalid UTF-8, oversized, and hidden files are skipped by default. Remote deadlines and result budgets return explicit partial-result flags.',
+    description: 'Use to search UTF-8 file contents on a remote SSH target with a POSIX Extended Regular Expression. Set fixed_strings for a literal search and glob to limit files. Binary, invalid UTF-8, oversized, and hidden files are skipped by default; a path that names a hidden file is searched. Remote deadlines and result budgets return explicit partial-result flags.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {

@@ -53,7 +53,7 @@ npm run verify
 
 `Jobs.tla` 对 `src/jobs.py` 建模：启动、写输出、正常结束、崩溃、kill、记录退出码、读取、清理，以及输出超限后的明确终止。年龄回收由 `Age` 与 `ReapExpired` 显式建模，回收只允许在非运行状态发生。
 
-模型中的 `running` 表示 worker 存活。worker 会保持到进程组/会话内非僵尸成员全部退出，并由 worker 自身在 TERM 宽限期后升级为 KILL（bash `action:'kill'` 请求进程中断不影响升级）。实现侧要求 v4 worker 在成员退出且日志线程读到 EOF 后，连续两次扫描确认无成员才写 `done`；若命令以 `setsid` 等方式让后代脱离会话并继续持有输出管道，worker 在宽限期（普通结束 1 秒，显式 stop 后 5 秒）冻结日志并写 `output_detached` 与 `done`，直到最后一个写者退出前只继续排空管道以便后代不收到 SIGPIPE。没有 `done` 的 `killed`/`completed` 一律报告 `lost` 并拒绝清理（旧版本记录只报告 lost）。`Jobs.tla` 是简化抽象：模型中的 `lost` 只表示崩溃且无退出记录，不表示 v4 的 `done` 规则；`StatusConsistent` 是定义性一致性检查，不能检测实现的 v4 派生。进程组/会话、日志线程、总预留锁、UTF-8 分页和 v4 规则由 `test/jobs.test.mjs` 覆盖。
+模型中的 `running` 表示 worker 存活。worker 会保持到进程组/会话内非僵尸成员全部退出，并由 worker 自身在 TERM 宽限期后升级为 KILL（bash `action:'kill'` 请求进程中断不影响升级）。实现侧要求 v4 worker 在成员退出且日志线程读到 EOF 后，连续两次扫描确认无成员才写 `done`；若命令以 `setsid` 等方式让后代脱离会话并继续持有输出管道，worker 在宽限期（普通结束 1 秒，显式 stop 后 5 秒）冻结日志并写 `output_detached` 与 `done`，直到最后一个写者退出前只继续排空管道以便后代不收到 SIGPIPE。没有 `done` 的 `killed`/`completed` 一律报告 `lost`（旧版本记录同样如此），在日志被完整读取后允许清理，并在结果中附带 worker 缺失的警告：worker 消失后日志不会再增长，永久拒绝删除会让一条丢失记录占满全局预算。`Jobs.tla` 是简化抽象：模型中的 `lost` 只表示崩溃且无退出记录，不表示 v4 的 `done` 规则，也不建模"只写 reservation.json"的遗弃记录与其 60 秒宽限期回收；`StatusConsistent` 是定义性一致性检查，不能检测实现的 v4 派生。进程组/会话、日志线程、总预留锁、UTF-8 分页和 v4 规则由 `test/jobs.test.mjs` 覆盖。
 
 验证的性质：
 

@@ -11,18 +11,18 @@ Use `remote-ssh` tools for every operation on a remote workspace. Use local file
 
 1. Call `ssh_targets` when the target is unknown. Use `action: "discover"` to list Tailscale nodes and `action: "status"` for diagnostics.
 2. Pass the configured `target` name explicitly to every remote operation.
-3. Use `ssh_glob` for filename discovery and `ssh_grep` for content search. Dependency and cache directories (`node_modules`, virtualenvs, tool caches) are skipped by default; pass `include_ignored: true` only when you need them.
-4. Use `ssh_read` before `ssh_edit`. Use `ssh_write` for complete file replacement.
-5. Use `ssh_bash` for builds, tests, and other non-interactive commands. `action: "run"` waits for completion up to `timeout_ms` (default 50 s); a finished run returns the tail of its log. `action: "start"` detaches.
-6. Use `ssh_root` only when root privileges are required. Tailscale targets use the root Tailscale identity. OpenSSH targets use a direct root account or a root sudo worker. When sudo needs a password, enter it once in the local terminal; the in-memory cache lasts 20 minutes.
+3. Use `ssh_glob` for filename discovery and `ssh_grep` for content search. Dependency and cache directories (`node_modules`, virtualenvs, tool caches) and hidden files are skipped by default; pass `include_ignored: true` or `include_hidden: true` only when you need them. A `path` that names a hidden file (for example `.env`) is searched regardless, because naming it is consent.
+4. Use `ssh_read` before `ssh_edit`. Use `ssh_write` for complete file replacement. `has_more` is true whenever the page stops before the end of the file, so keep paging until it is false.
+5. Use `ssh_bash` for builds, tests, and other non-interactive commands. `action: "run"` waits for completion up to `timeout_ms` (default 50 s); a finished run returns the tail of its log. If the result's `read_offset` is below `next_offset`, the tail skipped bytes; page from `read_offset` before `cleanup`. `action: "start"` detaches.
+6. Use `ssh_root` only when root privileges are required. Tailscale targets use the root Tailscale identity. OpenSSH targets use a direct root account, an existing `sudo -n` ticket, or a password entered once in the local terminal; the in-memory cache lasts 20 minutes and a rotated password prompts once more automatically.
 7. Every command returns a persistent job. Use `ssh_job` with the same `target` and `principal`:
    - `wait` for completion (`until: "exit"`, the default) or for new output (`until: "output"`);
    - `output` with `next_offset` for pagination;
    - `kill` to terminate;
-   - `cleanup` only after a finished job has been fully read.
+   - `cleanup` only after a finished job has been fully read, passing `read_offset` when a run tail skipped bytes.
 8. Check both `status` and `exit_code`. `has_more: false` only describes the current output page.
-9. Root is enabled unless a target sets `allow_root: false`. With `allow_root: false`, `ssh_root` returns `ROOT_DISABLED` and a target that logs in as `root@...` is refused for every tool.
-10. If a job reports `output_detached`, a descendant left the job session but still holds the output pipe. The job is finished and cleanable; later output was not captured.
+9. Root is enabled unless a target sets `allow_root: false`. With `allow_root: false`, `ssh_root` returns `ROOT_DISABLED`, a target that logs in as `root@...` is refused for every tool, and `ssh_targets status` reports it as `endpoint_error`.
+10. If a job reports `output_detached`, a descendant left the job session but still holds the output pipe. The job is finished and cleanable; later output was not captured. A `lost` job (worker gone, no exit status) is also cleanable once fully read, and a record abandoned before its worker started is removed by `cleanup` after a minute.
 
 ## Recovery
 

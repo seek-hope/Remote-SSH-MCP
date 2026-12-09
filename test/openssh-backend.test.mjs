@@ -146,6 +146,13 @@ test('a root login is gated by allow_root for every tool, not only ssh_root', as
       assert.equal(result.structuredContent.error.code, 'ROOT_DISABLED')
       assert.match(result.structuredContent.error.message, /allow_root/)
     }
+    // Status reports the same refusal instead of a healthy target, so an
+    // operator diagnosing the target sees why every tool refuses it.
+    const status = await client.callTool({ name: 'ssh_targets', arguments: { action: 'status', target: 'rootbox' } })
+    const reported = status.structuredContent.targets[0]
+    assert.equal(reported.endpoint_error.code, 'ROOT_DISABLED')
+    assert.equal(reported.control_master_active, false)
+    assert.equal(reported.resolved, undefined)
   } finally {
     await client.close()
     await server.close()

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client'
@@ -120,4 +120,55 @@ test('dependency directories are pruned by default and line numbers match ssh_re
   }
   const read = await call('ssh_read', { target: 'dev', file_path: 'src/separators.txt' })
   assert.equal(read.structuredContent.total_lines, 3)
+}))
+
+test('an explicit hidden file is searched and delimiter names are not silently skipped', () => fixture(async ({ dir, call }) => {
+  const tree = join(dir, 'tree')
+  await mkdir(tree, { recursive: true })
+  await writeFile(join(tree, '.env'), 'needle\n')
+  await writeFile(join(tree, 'colon:name.txt'), 'needle\n')
+  await writeFile(join(tree, 'plain.txt'), 'needle\n')
+  const hidden = await call('ssh_grep', { target: 'dev', path: 'tree/.env', pattern: 'needle' })
+  assert.notEqual(hidden.isError, true, hidden.content?.[0]?.text)
+  assert.equal(hidden.structuredContent.count, 1, 'naming a hidden file is consent to search it')
+  const colon = await call('ssh_grep', { target: 'dev', path: 'tree', pattern: 'needle' })
+  assert.notEqual(colon.isError, true, colon.content?.[0]?.text)
+  // A directory scan still skips dotfiles by default; the delimiter name must
+  // not be dropped the way it was before.
+  assert.equal(colon.structuredContent.count, 2, 'a name containing : must still match')
+  assert.ok(colon.structuredContent.matches.some(match => match.path.endsWith('colon:name.txt')))
+  const literal = await call('ssh_grep', { target: 'dev', path: 'tree', pattern: 'needle', fixed_strings: true })
+  assert.equal(literal.structuredContent.count, 2)
+  const withHidden = await call('ssh_grep', { target: 'dev', path: 'tree', pattern: 'needle', include_hidden: true })
+  assert.equal(withHidden.structuredContent.count, 3)
+}))
+
+test('an unreadable base directory is an explicit error, not an empty result', { skip: process.getuid?.() === 0 }, () => fixture(async ({ dir, call }) => {
+  const closed = join(dir, 'closed')
+  await mkdir(closed)
+  await writeFile(join(closed, 'secret.txt'), 'needle\n')
+  await chmod(closed, 0o000)
+  try {
+    const result = await call('ssh_grep', { target: 'dev', path: 'closed', pattern: 'needle' })
+    assert.equal(result.isError, true)
+    assert.equal(result.structuredContent.error.code, 'PERMISSION_DENIED')
+  } finally {
+    await chmod(closed, 0o700)
+  }
+}))
+
+test('batched grep parsing follows the POSIX file:line:text order', () => fixture(async ({ dir, call }) => {
+  const tree = join(dir, 'order')
+  await mkdir(tree, { recursive: true })
+  // The match is in the second operand and on line 2, so a parser that swaps
+  // file and line, or that keys on the last colon, produces a different result.
+  await writeFile(join(tree, 'a.txt'), 'first\nsecond\n')
+  await writeFile(join(tree, 'b.txt'), 'alpha\nneedle:with:colons\n')
+  const result = await call('ssh_grep', { target: 'dev', path: 'order', pattern: 'needle' })
+  assert.notEqual(result.isError, true, result.content?.[0]?.text)
+  assert.equal(result.structuredContent.count, 1)
+  const [match] = result.structuredContent.matches
+  assert.ok(match.path.endsWith('b.txt'), match.path)
+  assert.equal(match.line, 2)
+  assert.equal(match.text, 'needle:with:colons', 'the selected line is the remainder after file and line')
 }))

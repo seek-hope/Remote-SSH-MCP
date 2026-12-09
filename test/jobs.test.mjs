@@ -160,7 +160,7 @@ test('a shell exiting before its background child does not permit premature clea
   await until(async () => !await alive(child))
 }))
 
-test('a worker killed after its child starts leaves a lost job and refuses cleanup', linux, async () => fixture(async ({ invoke, start }) => {
+test('a worker killed after its child starts leaves a lost job that can be cleaned up', linux, async () => fixture(async ({ invoke, start }) => {
   const { worker, child } = await start()
   process.kill(worker.pid, 'SIGKILL')
   await until(async () => (await invoke({ action: 'output' })).status === 'lost')
@@ -168,11 +168,15 @@ test('a worker killed after its child starts leaves a lost job and refuses clean
   assert.equal(result.status, 'lost')
   assert.equal(result.worker_missing, true)
   assert.match(result.warning, /descendants may still be running/)
-  await assert.rejects(invoke({ action: 'output', cleanup: true }), /lost job/)
+  // The worker owned the log, so it can no longer grow. Refusing cleanup
+  // forever would let one lost job consume the global output budget.
+  const cleaned = await invoke({ action: 'output', cleanup: true })
+  assert.equal(cleaned.cleaned_up, true)
+  assert.match(cleaned.warning, /worker is missing/)
   assert.equal(await alive(child), true, 'the surviving child is not silently forgotten')
 }))
 
-test('a worker killed after a kill request is lost and cannot be cleaned up', linux, async () => fixture(async ({ invoke, start, job_id, env }) => {
+test('a worker killed after a kill request is lost but can be cleaned up', linux, async () => fixture(async ({ invoke, start, job_id, env }) => {
   const { worker, child } = await start()
   // A bash kill writes this marker before signalling; the worker then dies
   // without proving its members stopped.
@@ -182,7 +186,8 @@ test('a worker killed after a kill request is lost and cannot be cleaned up', li
   const result = await invoke({ action: 'output' })
   assert.equal(result.status, 'lost')
   assert.equal(result.worker_missing, true)
-  await assert.rejects(invoke({ action: 'output', cleanup: true }), /lost job/)
+  const cleaned = await invoke({ action: 'output', cleanup: true })
+  assert.equal(cleaned.cleaned_up, true)
   assert.equal(await alive(child), true, 'the surviving child is not silently forgotten')
 }))
 
@@ -278,7 +283,7 @@ test('job output preserves a UTF-8 character split at a running job current EOF'
   }
 })
 
-test('an older job record is lost and refuses cleanup', linux, async () => {
+test('an older job record is lost, refuses cleanup while running, and can be cleaned once final', linux, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-job-older-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
   const job_id = randomUUID()
@@ -299,7 +304,72 @@ test('an older job record is lost and refuses cleanup', linux, async () => {
     const out = await call({ action: 'output', job_id })
     assert.equal(out.status, 'lost')
     assert.equal(out.worker_missing, true)
-    await assert.rejects(call({ action: 'output', job_id, cleanup: true }), /lost job/)
+    const cleaned = await call({ action: 'output', job_id, cleanup: true })
+    assert.equal(cleaned.cleaned_up, true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('an abandoned reservation-only record is reclaimed instead of blocking the budget', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-reservation-'))
+  const env = {
+    ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs'),
+    REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES: '65536', REMOTE_SSH_JOB_TOTAL_OUTPUT_LIMIT_BYTES: '65536',
+  }
+  const call = async request => {
+    const proc = exec('python3', [script], { env, timeout: 10000 })
+    proc.child.stdin.end(JSON.stringify(request))
+    return JSON.parse((await proc).stdout)
+  }
+  const root = env.REMOTE_SSH_JOB_DIR
+  const abandoned = join(root, randomUUID())
+  try {
+    // A helper that died between reserving budget and spawning its worker.
+    await mkdir(abandoned, { recursive: true })
+    await writeFile(join(abandoned, 'reservation.json'), JSON.stringify({ bytes: 65536 }))
+    const past = new Date(Date.now() - 120_000)
+    await utimes(abandoned, past, past)
+    const started = await call({ action: 'start', job_id: randomUUID(), workdir: dir, command: 'true', wait_ms: 2000 })
+    assert.equal(started.status, 'completed')
+    assert.equal(started.reclaimed_jobs, 1)
+    assert.equal(started.reclaimed_bytes, 65536)
+    await assert.rejects(stat(abandoned), { code: 'ENOENT' })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('cleanup removes a reservation-only record after its grace period but not before', linux, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'remote-job-reservation-cleanup-'))
+  const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
+  const call = async request => {
+    const proc = exec('python3', [script], { env, timeout: 10000 })
+    proc.child.stdin.end(JSON.stringify(request))
+    return JSON.parse((await proc).stdout)
+  }
+  const root = env.REMOTE_SSH_JOB_DIR
+  const fails = async job_id => {
+    const proc = exec('python3', [script], { env, timeout: 10000 })
+    proc.child.stdin.end(JSON.stringify({ job_id, action: 'output', cleanup: true }))
+    await assert.rejects(proc, /JOB_STATE_UNAVAILABLE/)
+  }
+  try {
+    const fresh = randomUUID()
+    await mkdir(join(root, fresh), { recursive: true })
+    await writeFile(join(root, fresh, 'reservation.json'), JSON.stringify({ bytes: 1024 }))
+    await fails(fresh)
+    assert.equal((await stat(join(root, fresh))).isDirectory(), true)
+
+    const old = randomUUID()
+    await mkdir(join(root, old), { recursive: true })
+    await writeFile(join(root, old, 'reservation.json'), JSON.stringify({ bytes: 1024 }))
+    const past = new Date(Date.now() - 120_000)
+    await utimes(join(root, old), past, past)
+    const cleaned = await call({ action: 'output', job_id: old, cleanup: true })
+    assert.equal(cleaned.cleaned_up, true)
+    assert.equal(cleaned.status, 'lost')
+    await assert.rejects(stat(join(root, old)), { code: 'ENOENT' })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -373,7 +443,7 @@ test('bash output keeps a partial trailing character pending for a lost job', li
   }
 })
 
-test('a current job with an exit file but no done marker is lost and refuses cleanup', linux, async () => {
+test('a current job with an exit file but no done marker is lost but can be cleaned up', linux, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-job-nodone-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
   const job_id = randomUUID()
@@ -391,7 +461,8 @@ test('a current job with an exit file but no done marker is lost and refuses cle
     const out = await call({ action: 'output', job_id })
     assert.equal(out.status, 'lost')
     assert.equal(out.worker_missing, true)
-    await assert.rejects(call({ action: 'output', job_id, cleanup: true }), /lost job/)
+    const cleaned = await call({ action: 'output', job_id, cleanup: true })
+    assert.equal(cleaned.cleaned_up, true)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -677,7 +748,7 @@ test('cleanup rejects skipped and beyond-EOF reads until the log is consumed con
   await until(async () => (await stat(join(record, 'done')).then(() => true, () => false)))
   await assert.rejects(invoke({ action: 'output', offset: 999999, cleanup: true }), /offset exceeds/i)
   assert.ok((await stat(record)).isDirectory())
-  await assert.rejects(invoke({ action: 'output', offset: 6, cleanup: true }), /contiguous read/i)
+  await assert.rejects(invoke({ action: 'output', offset: 8, limit: 65536, cleanup: true }), /without gaps/i)
   assert.ok((await stat(record)).isDirectory())
   const read = await invoke({ action: 'output', offset: started.next_offset, limit: 65536 })
   assert.equal(read.output, 'unread-output'.slice(started.next_offset))
@@ -692,7 +763,7 @@ test('failed cleanup is read-only and cannot hide later unread output', linux, a
   await assert.rejects(invoke({ action: 'output', offset: started.next_offset, cleanup: true }), /finished job/i)
   assert.equal(await readFile(join(record, 'read_state'), 'utf8'), '4')
   await invoke({ action: 'kill' })
-  await assert.rejects(invoke({ action: 'output', offset: 6, cleanup: true }), /contiguous read/i)
+  await assert.rejects(invoke({ action: 'output', offset: 6, limit: 65536, cleanup: true }), /without gaps/i)
   assert.equal(await readFile(join(record, 'read_state'), 'utf8'), '4')
   await invoke({ action: 'output', offset: 4, limit: 65536 })
   assert.equal((await invoke({ action: 'output', offset: 6, cleanup: true })).cleaned_up, true)

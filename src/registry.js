@@ -113,8 +113,21 @@ export async function inspectTargets(storeFile, name, signal) {
       const target = targets[index]
       let endpoint
       let tailscale
+      let endpointError
+      let resolved
       if (target.backend === 'openssh') {
-        endpoint = target
+        try {
+          endpoint = await verifyOpenSshEndpoint(target, { signal })
+          resolved = {
+            host: endpoint.resolved_host, user: endpoint.remote_user,
+            port: endpoint.resolved_port, root_mode: endpoint.root_mode,
+          }
+        } catch (error) {
+          if (error?.code === 'ABORTED') throw error
+          // Status must agree with execution: a target refused for every other
+          // tool (for example a root login with allow_root:false) is not healthy.
+          endpointError = { code: error.code ?? 'SSH_CONFIG_INVALID', message: error.message }
+        }
         tailscale = { required: false }
       } else {
         try {
@@ -137,6 +150,8 @@ export async function inspectTargets(storeFile, name, signal) {
         control_master_active: control.code === 0,
         connection_detail: (control.stderr || control.stdout).trim(),
         tailscale,
+        ...(resolved ? { resolved } : {}),
+        ...(endpointError ? { endpoint_error: endpointError } : {}),
       }
     }
   }

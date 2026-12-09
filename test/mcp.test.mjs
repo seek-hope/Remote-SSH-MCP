@@ -106,6 +106,34 @@ test('target listing, validation, and recovery are structured', () => fixture(as
   assert.match(oldConfig.structuredContent.error.message, /invalid target/)
 }))
 
+test('a large run reports the contiguous read offset and keeps cleanup reachable', () => fixture(async ({ value, call }) => {
+  const run = await value('ssh_bash', { target: 'dev', command: 'seq 1 40000', limit: 65536, timeout_ms: 60000 })
+  assert.equal(run.status, 'completed')
+  assert.ok(run.log_bytes > 65536, 'the log spans more than one page')
+  assert.equal(run.read_offset, 65536, 'the first page is contiguous from zero')
+  assert.ok(run.next_offset > run.read_offset, 'the tail page starts after a gap')
+  const skipped = await call('ssh_job', { target: 'dev', action: 'cleanup', job_id: run.job_id, offset: run.next_offset })
+  assert.equal(skipped.isError, true)
+  assert.match(skipped.structuredContent.error.message, new RegExp(`offset ${run.read_offset}`))
+  let offset = run.read_offset
+  let page
+  do {
+    page = await value('ssh_job', { target: 'dev', action: 'output', job_id: run.job_id, offset, limit: 65536 })
+    offset = page.next_offset
+  } while (page.has_more)
+  const cleaned = await value('ssh_job', { target: 'dev', action: 'cleanup', job_id: run.job_id, offset })
+  assert.equal(cleaned.cleaned_up, true)
+}))
+
+test('a small run tail stays contiguous so cleanup needs no extra paging', () => fixture(async ({ value }) => {
+  const run = await value('ssh_bash', { target: 'dev', command: 'printf 0123456789abcdef', limit: 65536 })
+  assert.equal(run.next_offset, run.log_bytes)
+  assert.equal(run.read_offset, run.log_bytes)
+  assert.match(run.output, /0123456789abcdef/)
+  const cleaned = await value('ssh_job', { target: 'dev', action: 'cleanup', job_id: run.job_id, offset: run.next_offset })
+  assert.equal(cleaned.cleaned_up, true)
+}))
+
 test('file and search tools cover the complete coding workflow and edge states', () => fixture(async ({ dir, value, call }) => {
   const written = await value('ssh_write', { target: 'dev', file_path: 'src/a.txt', content: 'hello\nworld hello\n' })
   assert.equal(written.bytes, 18)

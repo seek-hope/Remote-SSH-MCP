@@ -22,6 +22,11 @@ ERROR_MARK = '__REMOTE_SSH_ERROR__'
 # stays cheap without letting a large tree build an unbounded argv.
 BATCH_FILES = 512
 BATCH_BYTES = 8 * 1024 * 1024
+# Linux caps one execve argv at roughly 128 KiB (MAX_ARG_STRLEN is 128 KiB per
+# string, ARG_MAX applies to the whole vector). Paths are charged separately
+# from the text bytes above so a tree of long names cannot make grep fail with
+# E2BIG, which would otherwise look like a bad regular expression.
+BATCH_ARGV_BYTES = 64 * 1024
 # Directory names that hold dependencies or generated state, never source.
 IGNORED_NAMES = frozenset({
     'node_modules', 'bower_components', 'jspm_packages',
@@ -106,11 +111,17 @@ def is_hidden(relative):
 
 
 def walk_files(base, include_hidden, include_ignored):
-    if base.is_file() or (base.is_symlink() and not base.is_dir()):
+    direct = base.is_file() or (base.is_symlink() and not base.is_dir())
+    if direct:
         yield base, Path(base.name)
         return
     if not base.is_dir():
         raise HelperError('PATH_NOT_FOUND', 'search path does not exist or is not a regular file or directory')
+    try:
+        with os.scandir(base):
+            pass
+    except PermissionError:
+        raise HelperError('PERMISSION_DENIED', 'search path cannot be listed: permission denied') from None
     for root, dirs, files in os.walk(base, followlinks=False):
         root_path = Path(root)
         keep = []
@@ -227,6 +238,58 @@ def common_directory(paths):
     return Path(*shared)
 
 
+def grep_one(path, pattern, request, deadline):
+    """Search one file whose name cannot ride a batch, with the same ERE."""
+    operands = ['--', pattern, str(path)]
+    # One extra match lets the caller see the overflow, as in the batched path.
+    command = ['grep', '-E', '-a', '-h', '-n', '-m', str(max(1, request['head_limit'] + 1))]
+    if request['ignore_case']:
+        command.append('-i')
+    command.extend(operands)
+    environment = dict(os.environ)
+    environment.pop('GREP_OPTIONS', None)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SearchDeadline()
+    try:
+        completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, timeout=remaining, check=False, env=environment)
+    except subprocess.TimeoutExpired:
+        raise SearchDeadline() from None
+    if completed.returncode not in (0, 1):
+        detail = completed.stderr.decode('utf-8', errors='replace').strip()
+        if grep_rejects_pattern(pattern, request, deadline, environment):
+            raise HelperError('REGEX_INVALID', 'grep rejected the search pattern: ' + detail)
+        raise HelperError('SEARCH_FAILED', 'grep failed: ' + (detail or 'exit %d' % completed.returncode))
+    found = []
+    # -h removes the filename, leaving the POSIX "line:selected-line" form,
+    # which is unambiguous because the selected line is the remainder.
+    for raw in completed.stdout.split(b'\n'):
+        number, separator, text = raw.partition(b':')
+        if not separator or not number.isdigit():
+            continue
+        found.append((int(number), text.decode('utf-8', errors='replace')))
+    return found
+
+
+def grep_rejects_pattern(pattern, request, deadline, environment):
+    """True when grep fails on the pattern itself, independent of its locale."""
+    probe = ['grep', '-E']
+    if request['ignore_case']:
+        probe.append('-i')
+    probe.extend(['--', pattern, os.devnull])
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SearchDeadline()
+    try:
+        verdict = subprocess.run(probe, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=remaining, check=False,
+                                 env=environment)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return verdict.returncode == 2
+
+
 def grep_batch(paths, base, pattern, request, deadline):
     """Run one grep over a batch of files.
 
@@ -239,6 +302,8 @@ def grep_batch(paths, base, pattern, request, deadline):
         return [], False
     operands = [str(path.relative_to(root)) for path in paths]
     if any(':' in operand or '\n' in operand for operand in operands):
+        # grep_search gives these names a dedicated grep instead of dropping
+        # them, so a positive match is never reported as "no matches".
         return [], False
     # One extra match per file lets the caller observe the overflow and set
     # truncated, instead of silently accepting a per-file cap.
@@ -257,8 +322,16 @@ def grep_batch(paths, base, pattern, request, deadline):
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                timeout=remaining, check=False, env=environment)
     if completed.returncode not in (0, 1):
-        raise HelperError('REGEX_INVALID', 'grep rejected the search: ' + completed.stderr.decode('utf-8', errors='replace').strip())
+        detail = completed.stderr.decode('utf-8', errors='replace').strip()
+        # grep exits 2 for any runtime failure, and its diagnostic is
+        # localized. Probe the pattern against /dev/null: only a pattern error
+        # makes that exit 2, so the classification does not depend on wording.
+        if grep_rejects_pattern(pattern, request, deadline, environment):
+            raise HelperError('REGEX_INVALID', 'grep rejected the search pattern: ' + detail)
+        raise HelperError('SEARCH_FAILED', 'grep failed: ' + (detail or 'exit %d' % completed.returncode))
     found = []
+    # POSIX specifies the output as "%s:" <file>, then "%d:" <line>, then the
+    # selected line; -H forces the file prefix even for a one-file batch.
     for raw in completed.stdout.split(b'\n'):
         if not raw:
             continue
@@ -277,9 +350,14 @@ def grep_batch(paths, base, pattern, request, deadline):
     return found, False
 
 
-def searchable(path, relative, max_file_bytes, include_hidden):
-    """Read one candidate file; returns (data, text) or None to skip it."""
-    if not include_hidden and is_hidden(relative):
+def searchable(path, relative, max_file_bytes, include_hidden, direct=False):
+    """Read one candidate file; returns text or None to skip it.
+
+    An explicit file base is searched even when its name starts with a dot:
+    naming the path is consent, and returning "no matches" for a file the
+    caller asked for is a silent false negative.
+    """
+    if not include_hidden and not direct and is_hidden(relative):
         return None
     try:
         source, info = regular_file(path)
@@ -314,6 +392,10 @@ def grep_search(base, pattern, request):
     result_bytes = 4096 + serialized(str(base)) + serialized(pattern)
     batch = []
     batch_bytes = 0
+    batch_argv_bytes = 0
+    # A file base is an explicit request, so hidden-name filtering and the
+    # dependency pruner (which only affect directory scans) do not apply.
+    direct = base.is_file() or (base.is_symlink() and not base.is_dir())
 
     def emit(path, line_number, line):
         nonlocal truncated, result_bytes
@@ -363,27 +445,37 @@ def grep_search(base, pattern, request):
                 break
             scanned += 1
             if fixed_strings:
-                text = searchable(path, relative, max_file_bytes, include_hidden)
+                text = searchable(path, relative, max_file_bytes, include_hidden, direct)
                 if text is None:
                     continue
                 for line_number, line in fixed_string_matches(text, pattern, request['ignore_case']):
                     if not emit(path, line_number, line):
                         return result_with_meta(base, pattern, matches, scanned, truncated, scan_truncated, timed_out)
                 continue
-            # grep needs safe, short operands: skip exotic names rather than
-            # risk misparsing them out of a NUL record.
+            # grep parses `path:line:text` positionally, so names containing a
+            # delimiter cannot ride the batch. Search them with one grep each
+            # instead of dropping them and reporting a false negative.
             if ':' in posix_path or '\n' in posix_path:
+                # Apply the same size, encoding and hidden-file filters as the
+                # batched path before running a dedicated grep.
+                if searchable(path, relative, max_file_bytes, include_hidden, direct) is None:
+                    continue
+                for line_number, line in grep_one(path, pattern, request, deadline):
+                    if not emit(path, line_number, line):
+                        return result_with_meta(base, pattern, matches, scanned, truncated, scan_truncated, timed_out)
                 continue
-            text = searchable(path, relative, max_file_bytes, include_hidden)
+            text = searchable(path, relative, max_file_bytes, include_hidden, direct)
             if text is None:
                 continue
             batch.append((path, relative, len(text)))
             batch_bytes += len(text)
-            if len(batch) >= BATCH_FILES or batch_bytes >= BATCH_BYTES:
+            batch_argv_bytes += len(posix_path.encode('utf-8')) + 1
+            if len(batch) >= BATCH_FILES or batch_bytes >= BATCH_BYTES or batch_argv_bytes >= BATCH_ARGV_BYTES:
                 if not run_batch():
                     return result_with_meta(base, pattern, matches, scanned, truncated, scan_truncated, timed_out)
                 batch = []
                 batch_bytes = 0
+                batch_argv_bytes = 0
         if not fixed_strings and not run_batch():
             return result_with_meta(base, pattern, matches, scanned, truncated, scan_truncated, timed_out)
     except SearchDeadline:

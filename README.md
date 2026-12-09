@@ -2,7 +2,7 @@
 
 remote-ssh MCP 是一个面向 coding agent 的远程 Linux 工作区服务。v3.2 支持 **Tailscale SSH** 与 **OpenSSH** 两种目标后端，通过本机 OpenSSH 执行远端命令，并提供结构化文件、搜索、持久任务和特权执行工具。
 
-普通命令通过 ControlMaster 复用连接。`ssh_root` 在 Tailscale 目标上使用独立的 `root@node` 身份，在 OpenSSH 目标上使用直接 root 账户或非交互 `sudo -n`。SSH 密码和私钥口令仍由 OpenSSH/Tailscale 处理；OpenSSH sudo 密码由本机终端安全采集，并仅在本进程内存中缓存 20 分钟。
+普通命令通过 ControlMaster 复用连接。`ssh_root` 在 Tailscale 目标上使用独立的 `root@node` 身份，在 OpenSSH 目标上使用直接 root 账户，或在使用 `sudo -n` 票据成功时直接执行；需要密码时由本机终端输入一次。SSH 密码和私钥口令仍由 OpenSSH/Tailscale 处理；OpenSSH sudo 密码由本机终端安全采集，并仅在本进程内存中缓存 20 分钟。
 
 ## 特性
 
@@ -140,7 +140,7 @@ MCP 客户端配置：
 {"action":"status","target":"gpu"}
 ```
 
-`list` 仅读取本地配置；`discover` 列出 tailnet 节点，不会自动添加目标；`status` 报告 `control_master_active`（本机是否已有可复用的 ControlMaster；空闲主机的 `false` 是正常状态）；Tailscale 目标还报告 tailnet 状态，OpenSSH 目标不需要 Tailscale。
+`list` 仅读取本地配置；`discover` 列出 tailnet 节点，不会自动添加目标；`status` 报告 `control_master_active`（本机是否已有可复用的 ControlMaster；空闲主机的 `false` 是正常状态），并对 OpenSSH 目标执行与其它工具相同的 `ssh -G` 解析与 root 登录门禁，返回 `resolved`（解析后的 host/user/port/root_mode）或 `endpoint_error`。这样被拒绝的目标不会在 status 里显示为健康；Tailscale 目标还报告 tailnet 状态，OpenSSH 目标不需要 Tailscale。
 
 ## 工具
 
@@ -172,7 +172,7 @@ MCP 客户端配置：
 {"target":"gpu","path":"src","pattern":"connect\\(","glob":"*.js","head_limit":100}
 ```
 
-两个搜索工具默认跳过隐藏路径，以及依赖和缓存目录（`node_modules`、`bower_components`、`__pycache__`、`site-packages`、`.venv`、`venv`、`.tox`、`.gradle`、`.next`、`target` 等，以及带 `pyvenv.cfg` 或 `CACHEDIR.TAG` 的目录）。需要搜索这些目录时传入 `include_ignored: true`。它们通过 `max_files`、`timeout_ms` 和 4 MiB 序列化结果预算限制远端工作；`ssh_grep` 还跳过二进制、非法 UTF-8 和超过 `max_file_bytes` 的文件，正则由无 shell 的 `grep -E` 批量执行，一个批次只启动一次 grep。`truncated` 表示匹配数或结果字节预算达到上限，`scan_truncated` 表示候选文件数达到上限，`timed_out` 表示远端 deadline 到期，`result_bytes` 记录实际结构化结果大小。行号与 `ssh_read` 一致。
+两个搜索工具默认跳过隐藏路径，以及依赖和缓存目录（`node_modules`、`bower_components`、`__pycache__`、`site-packages`、`.venv`、`venv`、`.tox`、`.gradle`、`.next`、`target` 等，以及带 `pyvenv.cfg` 或 `CACHEDIR.TAG` 的目录）。需要搜索这些目录时传入 `include_ignored: true`。显式把 `path` 指向一个隐藏文件时（例如 `.env`）会照常搜索，因为点名文件即视为同意。文件名含 `:` 或换行时不会进入 `grep` 批次（其输出按位置解析），改由进程内匹配器处理，不会静默漏报。搜索通过 `max_files`、`timeout_ms` 和 4 MiB 序列化结果预算限制远端工作；`ssh_grep` 还跳过二进制、非法 UTF-8 和超过 `max_file_bytes` 的文件，正则由无 shell 的 `grep -E` 批量执行，一个批次只启动一次 grep，路径参数另按 64 KiB 分批以避开 `execve` 的 argv 上限。`truncated` 表示匹配数或结果字节预算达到上限，`scan_truncated` 表示候选文件数达到上限，`timed_out` 表示远端 deadline 到期，`result_bytes` 记录实际结构化结果大小。行号与 `ssh_read` 一致。`grep` 的运行时失败（例如 `E2BIG`、文件消失）返回 `SEARCH_FAILED`，只有模式本身非法才返回 `REGEX_INVALID`。
 
 ### 读取与编辑
 
@@ -180,7 +180,7 @@ MCP 客户端配置：
 {"target":"gpu","file_path":"README.md","offset":1,"limit":200}
 ```
 
-`ssh_read` 的结构化结果包含原始 `content`、`next_offset`、`total_lines`、`byte_limited` 和 `has_more`；文本内容带准确行号。默认读取 500 行、128 KiB，最多 2000 行、1 MiB。
+`ssh_read` 的结构化结果包含原始 `content`、`next_offset`、`total_lines`、`byte_limited` 和 `has_more`；文本内容带准确行号。`has_more` 由「本页是否已到文件末尾」决定，偏移落在中间时为 `true`，只有读到最后一个完整页才为 `false`。默认读取 500 行、128 KiB，最多 2000 行、1 MiB。
 
 `ssh_write` 使用原始 stdin 上传，远端校验字节数与 SHA-256 后在同目录原子替换。新文件权限为 `0600`，已有文件保留普通权限位和可读取的扩展元数据，并清除 setuid/setgid 与提权能力。符号链接写入真实目标，硬链接和非普通文件会被拒绝。
 
@@ -200,9 +200,9 @@ MCP 客户端配置：
 
 `action` 为 `run`（默认）或 `start`：
 
-- `run` 等待任务结束，最长 `timeout_ms`（默认 50000，保持在常见 60 秒 MCP 请求上限内）；等待结束不会终止任务，返回 `running`，并可用 `ssh_job` 继续等待。任务结束时默认返回日志末尾 `limit` 字节（失败诊断通常在末尾）；`tail: false` 返回开头。
+- `run` 等待任务结束，最长 `timeout_ms`（默认 50000，保持在常见 60 秒 MCP 请求上限内）；等待结束不会终止任务，返回 `running`，并可用 `ssh_job` 继续等待。任务结束时默认返回日志末尾 `limit` 字节（失败诊断通常在末尾）；`tail: false` 返回开头。若剩余未读内容不超过 `limit`，末尾页从连续读取位置开始，因此仍可直接 `cleanup`；内容更多时返回最后 `limit` 字节并附带 `read_offset`，表示中间有未读区间，需从该偏移继续分页。
 - `start` 立即返回。
-- 两者都返回 `job_id`、`principal`、`root_mode`、`status`、`exit_code`、`output`、`next_offset` 和 `has_more`。
+- 两者都返回 `job_id`、`principal`、`root_mode`、`status`、`exit_code`、`output`、`next_offset`、`read_offset` 和 `has_more`。
 - `stdin` 是可选 UTF-8 文本，最大 4 MiB；命令不提供交互式 TTY。
 - 对重要副作用，调用前生成全新 UUID 并传入 `job_id`，响应丢失后先查询该任务。
 
@@ -216,7 +216,7 @@ Tailscale root 连接不复用 ControlMaster，额外认证返回 `AUTH_REQUIRED
 
 OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他账户在同一个远端 shell 中先尝试现有 sudo 票据，认证不足时用缓存的密码执行 `sudo -S -p '' -v`，成功后通过 `sudo -n -H -- python3 ...` 启动 root 任务 helper 和 worker。这样工作目录、进程组终止和初始化清理都由同一特权身份处理。
 
-首次认证会在运行 MCP 的本机打开终端，用不回显的 `read -s` 读取一次密码，经 `0700` 私有 Unix socket 交给 MCP 进程。密码仅保留在内存和 SSH/sudo stdin 中，验证通过后默认缓存 20 分钟；在此期间同一目标的后续 `ssh_root` 调用无需再次输入。认证失败不会创建任务，错误密码会立即失效。无图形环境时需设置 `REMOTE_SSH_TERMINAL` 为可打开的终端命令，例如 `x-terminal-emulator -- bash -lc`。
+首次认证会在运行 MCP 的本机打开终端，用不回显的 `read -s` 读取一次密码，经 `0700` 私有 Unix socket 交给 MCP 进程。密码仅保留在内存和 SSH/sudo stdin 中，验证通过后默认缓存 20 分钟；在此期间同一目标的后续 `ssh_root` 调用无需再次输入。认证失败不会创建任务，错误密码会立即失效。远端密码在缓存有效期内被修改时，该次调用会在缓存凭据被拒绝后自动丢弃并重新提示一次，不需要用户手动重试；票据在预检与执行之间失效（并发 `sudo -k`、极短 `timestamp_timeout`）按认证请求处理并自动重试一次，命令尚未启动，因此不会误报为传输失败。无图形环境时需设置 `REMOTE_SSH_TERMINAL` 为可打开的终端命令，例如 `x-terminal-emulator -- bash -lc`。
 
 ### 任务管理
 
@@ -234,7 +234,7 @@ OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他
 
 `wait` 默认等到任务结束（`until: "exit"`）；`until: "output"` 在出现新输出时立即返回，适合连续跟踪日志。它在等待期间不持有全局任务预算锁，其他任务仍可启动、读取或清理。`has_more: false` 只表示当前没有更多输出；必须同时检查 `status` 和 `exit_code`。
 
-`kill` 向任务进程组、同一会话成员以及仍持有任务输出管道的进程发送 TERM，随后按既有协议升级 KILL。若命令用 `setsid` 等方式让后代脱离会话并继续持有输出管道，任务会在宽限期后标记 `output_detached` 并结束，日志不再增长；`kill` 仍会尝试终止该后代。服务端记录连续读取高水位；跳读不会推进该进度，越过 EOF 的 offset 会报错。`cleanup` 要求显式传入最终 `offset`，且任务必须完成并从 0 连续读至日志末尾；运行中、lost、跳过未读内容或仍有未读输出时拒绝删除：
+`kill` 向任务进程组、同一会话成员以及仍持有任务输出管道的进程发送 TERM，随后按既有协议升级 KILL。若命令用 `setsid` 等方式让后代脱离会话并继续持有输出管道，任务会在宽限期后标记 `output_detached` 并结束，日志不再增长；`kill` 仍会尝试终止该后代。服务端记录连续读取高水位 `read_offset`；跳读不会推进该进度，越过 EOF 的 offset 会报错。`cleanup` 要求显式传入最终 `offset`，且任务必须结束并从 `read_offset` 连续读至日志末尾；运行中、跳过未读内容或仍有未读输出时拒绝删除，拒绝消息会给出应从哪个偏移继续读。worker 已消失的 `lost` 任务不会再写入日志，完整读取后允许清理，并在结果中附带警告，避免一条丢失记录永久占用全局预算。只有 `reservation.json`、没有 `state.json` 的记录（helper 在启动 worker 前退出）在 60 秒宽限期后由 `cleanup` 删除，下一次启动任务时也会自动回收：
 
 ```json
 {"target":"gpu","principal":"user","action":"cleanup","job_id":"<uuid>","offset":32768}
@@ -277,7 +277,7 @@ OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他
 }
 ```
 
-远端 helper 用结构化错误行报告失败（稳定 `code`、消息、是否已生效），服务据此分类，`details.remote_code` 保留原始代码。常见错误包括 `INVALID_ARGUMENTS`、`TARGET_NOT_FOUND`、`ROOT_DISABLED`、`AUTH_REQUIRED`、`ACL_DENIED`、`TAILSCALE_OFFLINE`、`TAILSCALE_NODE_OFFLINE`、`TAILSCALE_NODE_AMBIGUOUS`、`HOST_KEY_VERIFICATION_FAILED`、`REMOTE_PLATFORM_UNSUPPORTED`、`SUDO_AUTH_REQUIRED`、`SUDO_DENIED`、`SUDO_TICKET_UNAVAILABLE`、`FILE_NOT_FOUND`、`FILE_NOT_UTF8`、`NOT_A_FILE`、`EDIT_NO_MATCH`、`EDIT_AMBIGUOUS`、`EDIT_TOO_LARGE`、`HARD_LINKED`、`STALE_EDIT`、`EDIT_OUTCOME_UNKNOWN`、`PATH_NOT_FOUND`、`NOT_A_DIRECTORY`、`REGEX_INVALID`、`JOB_EXISTS`、`JOB_NOT_FOUND`、`JOB_BUDGET_EXHAUSTED`、`JOB_NOT_CLEANABLE` 和 `WORKDIR_INVALID`。
+远端 helper 用结构化错误行报告失败（稳定 `code`、消息、是否已生效），服务据此分类，`details.remote_code` 保留原始代码。常见错误包括 `INVALID_ARGUMENTS`、`TARGET_NOT_FOUND`、`ROOT_DISABLED`、`AUTH_REQUIRED`、`ACL_DENIED`、`TAILSCALE_OFFLINE`、`TAILSCALE_NODE_OFFLINE`、`TAILSCALE_NODE_AMBIGUOUS`、`HOST_KEY_VERIFICATION_FAILED`、`REMOTE_PLATFORM_UNSUPPORTED`、`SUDO_AUTH_REQUIRED`、`SUDO_DENIED`、`SUDO_TICKET_UNAVAILABLE`、`FILE_NOT_FOUND`、`FILE_NOT_UTF8`、`NOT_A_FILE`、`EDIT_NO_MATCH`、`EDIT_AMBIGUOUS`、`EDIT_TOO_LARGE`、`HARD_LINKED`、`STALE_EDIT`、`EDIT_OUTCOME_UNKNOWN`、`PATH_NOT_FOUND`、`NOT_A_DIRECTORY`、`REGEX_INVALID`、`JOB_EXISTS`、`JOB_NOT_FOUND`、`JOB_BUDGET_EXHAUSTED`、`JOB_STATE_UNAVAILABLE`、`JOB_NOT_CLEANABLE`、`SEARCH_FAILED` 和 `WORKDIR_INVALID`。
 
 `retry_safe` 只在服务能确定操作尚未执行或操作只读时为 `true`。写回、任务启动或传输结果不确定时，先读取文件或查询任务。
 
@@ -298,7 +298,7 @@ OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他
 | --- | --- |
 | `REMOTE_SSH_TARGETS_FILE` | `~/.config/remote-ssh/targets.json`；`--targets` 优先 |
 | `REMOTE_SSH_SSH_CONFIG_FILE` | 可选隔离 OpenSSH 客户端配置 |
-| `REMOTE_SSH_CONTROL_DIR` | `~/.cache/remote-ssh/control-v3`，权限 `0700`；与旧版本连接隔离 |
+| `REMOTE_SSH_CONTROL_DIR` | `~/.cache/remote-ssh/control-v3`，权限 `0700`；与旧版本连接隔离。展开后的 socket 路径必须小于 108 字节（macOS 104），否则连接前即报错，因为 OpenSSH 对过长的 `ControlPath` 直接 fatal |
 | `REMOTE_SSH_HEALTH_CACHE_MS` | 普通连接健康提示，默认 `30000`，范围 0–60000 |
 | `REMOTE_SSH_SERVER_ALIVE_INTERVAL` | `30` 秒；`0` 禁用 |
 | `REMOTE_SSH_SERVER_ALIVE_COUNT_MAX` | `3` |

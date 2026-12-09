@@ -167,6 +167,17 @@ function hostNameArgs(target) {
  * (which still fails fast under BatchMode when the key needs a passphrase).
  * opts.controlPersist is the per-target seconds value (undefined = default).
  */
+// sockaddr_un.sun_path is 108 bytes on Linux and 104 on macOS; OpenSSH treats
+// a path that does not fit as fatal ("ControlPath too long"), so every ssh
+// call would fail. Reject it here with an actionable message.
+const MAX_CONTROL_PATH = process.platform === 'darwin' ? 104 : 108
+function assertControlPathLength(path) {
+  const bytes = Buffer.byteLength(path)
+  if (bytes >= MAX_CONTROL_PATH) {
+    throw new Error(`SSH ControlPath is too long for a Unix socket (${bytes} >= ${MAX_CONTROL_PATH} bytes): ${path}. Set REMOTE_SSH_CONTROL_DIR to a shorter directory.`)
+  }
+}
+
 function controlArgs(opts) {
   if (process.platform === 'win32') return [] // ControlMaster sockets are not wired up on Windows here
   const seconds = effectiveControlPersist(opts)
@@ -174,9 +185,12 @@ function controlArgs(opts) {
   // A warm-up resolves %C once with ssh -G; every command for that master must
   // use the identical path, because options such as ProxyJump=none change the
   // %C hash. resolvedSocket removes that mismatch entirely.
+  const socket = opts.resolvedSocket ?? `${controlDir()}/%C`
+  // %C is 40 hex characters; check the expanded length before ssh runs.
+  assertControlPathLength(opts.resolvedSocket ?? `${controlDir()}/${'x'.repeat(40)}`)
   return [
     '-o', 'ControlMaster=auto',
-    '-o', `ControlPath=${opts.resolvedSocket ?? `${controlDir()}/%C`}`,
+    '-o', `ControlPath=${socket}`,
     '-o', `ControlPersist=${seconds}`,
   ]
 }
@@ -666,6 +680,7 @@ export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false
   // the Tailscale session options a wildcard ProxyJump in ssh_config changes
   // the hash, so -O would inspect a socket the commands never create.
   const socket = resolvedSocket ?? `${controlDir()}/%C`
+  assertControlPathLength(resolvedSocket ?? `${controlDir()}/${'x'.repeat(40)}`)
   const args = ['-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR', ...clientConfigArgs(), ...sessionArgs(target), '-o', `ControlPath=${socket}`, ...hostNameArgs(target), ...portArgs(target), '-O', op, '--', target.ssh]
   return new Promise((resolve) => {
     const outChunks = []
@@ -740,7 +755,7 @@ export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false
  * destination is `ssh` (sshControl); both must produce the same key.
  */
 function masterKey(target) {
-  return `${controlDir()}\u0000${process.env.REMOTE_SSH_SSH_CONFIG_FILE ?? ''}\u0000${target.ssh ?? target.target}\u0000${target.hostName ?? ''}\u0000${target.port ?? ''}`
+  return `${controlDir()}\u0000${process.env.REMOTE_SSH_SSH_CONFIG_FILE ?? ''}\u0000${target.backend ?? ''}\u0000${target.ssh ?? target.target}\u0000${target.hostName ?? ''}\u0000${target.port ?? ''}`
 }
 
 async function warmControlMaster(target) {
@@ -752,6 +767,7 @@ async function warmControlMaster(target) {
   })
   const socket = stdout.match(/^controlpath (.+)\r?\n/m)?.[1].trim()
   if (!socket || socket === 'none') throw new Error('OpenSSH did not resolve a reusable ControlPath')
+  assertControlPathLength(socket)
   return withStoreLock(socket, async () => {
     const existing = await sshControl(target, 'check', 10_000, { fresh: true, resolvedSocket: socket })
     if (existing.code === 0) return { ok: true, mode: 'reused', detail: (existing.stderr || existing.stdout).trim() }

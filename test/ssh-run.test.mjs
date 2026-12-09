@@ -59,6 +59,19 @@ test('a control directory may contain # and backslash', async () => {
   }
 })
 
+test('a control directory that cannot fit a Unix socket path is rejected', async () => {
+  const previous = process.env.REMOTE_SSH_CONTROL_DIR
+  // sockaddr_un.sun_path is 108 bytes on Linux (104 on macOS); OpenSSH treats
+  // an over-long ControlPath as fatal, so the error must name the setting.
+  process.env.REMOTE_SSH_CONTROL_DIR = `/tmp/${'x'.repeat(120)}`
+  try {
+    await assert.rejects(sshSpawn({ target: 'h', controlPersist: 43200 }, 'true'), /ControlPath is too long[\s\S]*REMOTE_SSH_CONTROL_DIR/)
+  } finally {
+    if (previous === undefined) delete process.env.REMOTE_SSH_CONTROL_DIR
+    else process.env.REMOTE_SSH_CONTROL_DIR = previous
+  }
+})
+
 test('an unsafe control directory is rejected before spawning ssh', async () => {
   const previous = process.env.REMOTE_SSH_CONTROL_DIR
   process.env.REMOTE_SSH_CONTROL_DIR = '/tmp/remote ssh control'

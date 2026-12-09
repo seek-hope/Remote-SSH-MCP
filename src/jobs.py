@@ -15,6 +15,10 @@ import time
 
 DEFAULT_OUTPUT_LIMIT = 16 * 1024 * 1024
 DEFAULT_TOTAL_OUTPUT_LIMIT = 256 * 1024 * 1024
+# A directory holding only reservation.json means the helper died between
+# reserving budget and the worker publishing state.json. A worker does that
+# within a second of spawn, so a minute-old record is abandoned.
+RESERVATION_GRACE_SECONDS = 60
 DEFAULT_RETENTION_DAYS = 30
 ERROR_MARK = '__REMOTE_SSH_ERROR__'
 # Set once the requested effect exists (job started, signal sent, record
@@ -572,6 +576,25 @@ def main():
                         reclaimed_jobs += 1
                         reclaimed_bytes += size
                         continue
+                    # A reservation without state.json belongs to a helper that
+                    # died before spawning its worker. Nothing can finish it, so
+                    # reclaiming it keeps the budget usable.
+                    if (candidate_state is None and not (candidate / 'done').exists() and reservation > 0
+                            and now - candidate.lstat().st_mtime > RESERVATION_GRACE_SECONDS):
+                        shutil.rmtree(candidate)
+                        reclaimed_jobs += 1
+                        reclaimed_bytes += size
+                        continue
+                    # A lost job has no done marker, so the marker-based reaper
+                    # never sees it. Its log stopped growing when its worker
+                    # died; retention still bounds how long it may consume space.
+                    if (candidate_state is not None and not alive(candidate_state)
+                            and not (candidate / 'done').exists() and retention > 0
+                            and now - state_file.stat().st_mtime > retention * 86400):
+                        shutil.rmtree(candidate)
+                        reclaimed_jobs += 1
+                        reclaimed_bytes += size
+                        continue
                     reserved += size
                 except (OSError, ValueError, KeyError, HelperError):
                     raise HelperError('JOB_RECORD_INVALID', 'Cannot account for the existing job record %s; inspect the remote job directory' % candidate.name) from None
@@ -661,7 +684,7 @@ def wait_for_job(job, request):
         except (FileNotFoundError, json.JSONDecodeError):
             time.sleep(0.01)
     if state is None:
-        raise HelperError('JOB_STATE_UNAVAILABLE', 'Job worker did not publish a readable state; query again before taking action')
+        raise HelperError('JOB_STATE_UNAVAILABLE', 'Job worker did not publish a readable state; query again before taking action. A record abandoned before its worker started can be removed with cleanup after %d seconds.' % RESERVATION_GRACE_SECONDS)
     wait_ms = request.get('wait_ms', 50000)
     offset = request.get('offset', 0)
     until = request.get('until', 'exit')
@@ -701,6 +724,32 @@ def handle_existing(root, job, request):
     with budget_lock(root, bool(request.get('cleanup'))):
         require_job_directory(job)
         return _existing_job(job, request)
+
+
+def read_progress(job):
+    """Return the contiguous read cursor without creating or changing it."""
+    path = job / 'read_state'
+    flags = os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return 0
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise HelperError('JOB_RECORD_INVALID', 'Refusing a non-regular job read-state file')
+        raw = os.read(fd, 128)
+    finally:
+        os.close(fd)
+    if not raw.strip():
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        raise HelperError('JOB_RECORD_INVALID', 'Job read state is corrupt; refusing to report progress') from None
+    if value < 0:
+        raise HelperError('JOB_RECORD_INVALID', 'Job read state is corrupt; refusing to report progress')
+    return value
 
 
 def update_read_progress(job, request, result, persist=True):
@@ -751,7 +800,30 @@ def _existing_job(job, request):
         except (FileNotFoundError, json.JSONDecodeError):
             time.sleep(0.01)
     if state is None:
-        raise HelperError('JOB_STATE_UNAVAILABLE', 'Job worker did not publish a readable state; query again before taking action')
+        if request.get('cleanup'):
+            # Only reservation.json exists: the helper died before its worker
+            # published state.json. After the grace period nothing can adopt
+            # the record, so cleanup removes it and frees the budget.
+            try:
+                age = time.time() - job.lstat().st_mtime
+                out_info = (job / 'out').lstat()
+                size = out_info.st_size if stat.S_ISREG(out_info.st_mode) else 0
+            except FileNotFoundError:
+                size = 0
+            except OSError:
+                age, size = 0, 0
+            if age > RESERVATION_GRACE_SECONDS:
+                # handle_existing already holds the exclusive budget lock.
+                info = job.lstat()
+                if not stat.S_ISDIR(info.st_mode) or (job / 'state.json').exists():
+                    raise HelperError('JOB_RECORD_INVALID', 'Job record changed while it was being cleaned up; inspect the remote job directory')
+                shutil.rmtree(job)
+                PROGRESS['committed'] = True
+                return {'job_id': job.name, 'status': 'lost', 'exit_code': None, 'output': '',
+                        'next_offset': 0, 'has_more': False, 'log_bytes': size, 'read_offset': 0,
+                        'cleaned_up': True,
+                        'warning': 'the helper exited before starting its worker; the abandoned record was removed'}
+        raise HelperError('JOB_STATE_UNAVAILABLE', 'Job worker did not publish a readable state; query again before taking action. A record abandoned before its worker started can be removed with cleanup after %d seconds.' % RESERVATION_GRACE_SECONDS)
     if action == 'kill' and not (job / 'done').exists() and alive(state):
         (job / 'killed').touch()
         try:
@@ -774,13 +846,22 @@ def _existing_job(job, request):
         # Failed cleanup returns no output page, so it must not mark that page
         # as read. Successful cleanup deletes the record and needs no write.
         result['read_offset'] = update_read_progress(job, request, result, persist=not request.get('cleanup'))
+    else:
+        # Control actions (kill) and waits report the contiguous cursor so the
+        # caller knows where an unread gap starts without another round trip.
+        result['read_offset'] = read_progress(job)
     if request.get('cleanup'):
-        if result['status'] == 'lost':
-            raise HelperError('JOB_NOT_CLEANABLE', 'Refusing cleanup of a lost job: its worker did not finish and descendants may still be running; verify on the remote host first')
         if result['has_more'] or not clean:
-            raise HelperError('JOB_NOT_CLEANABLE', 'Cleanup requires a finished job with no unread output after this chunk')
+            if result['status'] == 'running':
+                raise HelperError('JOB_NOT_CLEANABLE', 'Cleanup requires a finished job; this job is still running. Kill it or wait for it to exit')
+            if result['has_more']:
+                raise HelperError('JOB_NOT_CLEANABLE', 'Cleanup requires a finished job with no unread output after this chunk')
         if result.get('read_offset', 0) < result['log_bytes']:
-            raise HelperError('JOB_NOT_CLEANABLE', 'Cleanup requires a contiguous read from offset 0 through the end of the log; skipped output is still unread')
+            raise HelperError('JOB_NOT_CLEANABLE', 'Cleanup requires reading the log without gaps from offset 0 to the end; %d of %d bytes are still unread. Read from offset %d (offset="read_offset") until has_more is false, then clean up. The tail page of a large run skips bytes, so pass that read_offset instead of next_offset.' % (result['log_bytes'] - result.get('read_offset', 0), result['log_bytes'], result.get('read_offset', 0)))
+        if result['status'] == 'lost':
+            # The worker died, so nothing can append to this log any more.
+            # Refusing forever would let one lost job consume the whole budget.
+            result['warning'] = 'the job worker is missing; the log is final but its exit status is unknown'
         PROGRESS['committed'] = True
         shutil.rmtree(job)
         result['cleaned_up'] = True
