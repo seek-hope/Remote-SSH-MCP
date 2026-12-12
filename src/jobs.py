@@ -1,12 +1,14 @@
 """Remote Linux job operations, invoked over SSH with a JSON request on stdin."""
 import codecs
 from contextlib import contextmanager
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import select
 import signal
 import stat
 import subprocess
@@ -101,6 +103,42 @@ def read_regular_text(path, max_bytes=1024 * 1024, errors='strict'):
             os.close(fd)
 
 
+# Each SSH request has its own helper process. Deadlines use the remote
+# monotonic clock; client and server wall clocks need not agree.
+DEADLINE = float('inf')
+START_DEADLINE = float('inf')
+TRACE = False
+
+
+def phase(name):
+    if TRACE:
+        print('__REMOTE_SSH_PHASE__' + name, file=sys.stderr, flush=True)
+
+
+def check_start():
+    if time.monotonic() >= START_DEADLINE:
+        raise HelperError('JOB_ADMISSION_TIMEOUT', 'Job admission deadline expired before launch')
+    # No writes are needed to detect an abandoned SSH stdout pipe.
+    poll = select.poll()
+    poll.register(sys.stdout, 0)
+    if poll.poll(0):
+        raise HelperError('JOB_CANCELLED', 'Response channel closed before launch')
+
+
+def acquire(fd, operation, name):
+    deadline = min(DEADLINE, START_DEADLINE, time.monotonic() + 2)
+    while True:
+        if time.monotonic() >= deadline:
+            raise HelperError('JOB_LOCK_TIMEOUT', 'Timed out waiting for the %s lock' % name)
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            return
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+        time.sleep(0.025)
+
+
 @contextmanager
 def budget_lock(root, exclusive):
     """Coordinate admission/reaping with readers using one cross-process lock."""
@@ -109,21 +147,118 @@ def budget_lock(root, exclusive):
     fd = os.open(root / '.budget', flags, 0o600)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise HelperError('JOB_RECORD_INVALID', 'Refusing a non-regular job budget lock')
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise HelperError('JOB_RECORD_INVALID', 'Refusing a non-regular or linked job budget lock')
         with os.fdopen(fd, 'r+b') as budget_file:
             fd = None
-            fcntl.flock(budget_file, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            phase('budget_lock')
+            acquire(budget_file, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH, 'job budget')
             yield budget_file
     finally:
         if fd is not None:
             os.close(fd)
 
 
-def finished_marker(job):
-    """Return the current-protocol completion marker, or None for running/lost."""
-    done = job / 'done'
-    return done if done.exists() else None
+def read_budget(root, budget, retention, now):
+    # Only finished logs are immutable. A change in directory membership
+    # outside this protocol (crash or older helper) forces a full scan.
+    try:
+        cache = json.loads(budget.read(65537).decode('ascii'))
+        if (cache['generation'] == root.stat().st_mtime_ns and cache['retention'] == retention
+                and now < cache['expires'] <= now + 300
+                and type(cache['bytes']) is int and cache['bytes'] >= 0
+                and isinstance(cache['pending'], list)
+                and all(re.fullmatch(r'[0-9a-f-]{36}', name) for name in cache['pending'])):
+            return cache
+    except (ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def budget_candidates(root, budget, retention, now):
+    cache = read_budget(root, budget, retention, now)
+    if cache is not None:
+        return cache['bytes'], cache['expires'], (root / name for name in cache['pending'])
+    return 0, now + 300, root.iterdir()
+
+
+def save_budget(root, budget, retention, frozen, expires, pending):
+    data = json.dumps(dict(generation=root.stat().st_mtime_ns, retention=retention,
+                           bytes=frozen, expires=expires, pending=pending)).encode('ascii')
+    budget.seek(0)
+    budget.truncate()
+    if len(data) <= 65536:
+        budget.write(data)
+
+
+def remove_record(root, budget, job, log_bytes=0):
+    # Read the generation before removal changes the directory mtime.
+    cache = read_budget(root, budget, retention_days(), time.time())
+    shutil.rmtree(job)
+    if cache is not None:
+        if job.name in cache['pending']:
+            cache['pending'].remove(job.name)
+        else:
+            cache['bytes'] -= log_bytes
+        save_budget(root, budget, cache['retention'], cache['bytes'], cache['expires'], cache['pending'])
+
+
+def inspect_record(candidate, retention):
+    """Return the charge, whether it is final, and the earliest safe reap time."""
+    check_start()
+    try:
+        if not stat.S_ISDIR(candidate.lstat().st_mode):
+            return None
+        try:
+            done = (candidate / 'done').stat().st_mtime
+        except FileNotFoundError:
+            done = None
+        reservation = 0
+        expiry = done + retention * 86400 if done is not None and retention else None
+        if done is None:
+            state_file = candidate / 'state.json'
+            try:
+                state = json.loads(read_regular_text(state_file))
+            except FileNotFoundError:
+                state = None
+            if state is not None and not alive(state):
+                if retention:
+                    expiry = state_file.stat().st_mtime + retention * 86400
+            elif state is None or state.get('version', 1) >= 4:
+                try:
+                    reservation = int(json.loads(read_regular_text(candidate / 'reservation.json'))['bytes'])
+                except FileNotFoundError:
+                    pass
+                if state is None and reservation > 0:
+                    expiry = candidate.lstat().st_mtime + RESERVATION_GRACE_SECONDS
+        # Sample the log after checking liveness, so we count the last write.
+        try:
+            info = (candidate / 'out').lstat()
+        except FileNotFoundError:
+            size = 0
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('Refusing a non-regular job log')
+            size = info.st_size
+        return max(size, reservation), done is not None, expiry
+    except (OSError, ValueError, KeyError, HelperError):
+        raise HelperError('JOB_RECORD_INVALID', 'Cannot account for the existing job record %s; inspect the remote job directory' % candidate.name) from None
+
+
+def inspect_records(candidates, retention):
+    # NFS metadata round trips dominate a cold scan. Bound outstanding reads;
+    # only the lock owner mutates records and it must join before spawning.
+    paths = list(candidates)
+    if len(paths) < 8:
+        for path in paths:
+            yield path, inspect_record(path, retention)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import repeat
+    with ThreadPoolExecutor(max_workers=16 if len(paths) > 64 else 8) as pool:
+        for i in range(0, len(paths), 64):
+            batch = paths[i:i + 64]
+            yield from zip(batch, pool.map(inspect_record, batch, repeat(retention)))
 
 
 # The worker owns the log and drains the command's pipe. Only the worker can
@@ -273,6 +408,10 @@ try:
             def set_umask():
                 os.umask(account_umask)
             popen_options['preexec_fn'] = set_umask
+        # A crash between exec and ready must never authorize a replay.
+        (job / 'launching').touch()
+        if time.monotonic() >= float(sys.argv[3]):
+            raise RuntimeError('Job admission deadline expired before command launch')
         child = subprocess.Popen(['bash', str(command)], **popen_options)
         try:
             pipe_identity = os.readlink('/proc/self/fd/%d' % child.stdout.fileno())
@@ -481,7 +620,12 @@ def signal_worker(state, sig):
 
 
 def main():
+    global DEADLINE, START_DEADLINE, TRACE
+    began = time.monotonic()
     request = json.load(sys.stdin)
+    TRACE = request.get('trace', False)
+    phase('request')
+    DEADLINE = began + request.get('budget_ms', 630000) / 1000
     if not sys.platform.startswith('linux') or not os.path.exists('/proc/self/stat'):
         raise HelperError('REMOTE_PLATFORM_UNSUPPORTED', 'Job management requires a Linux remote with /proc; the command was not started')
     job_id = request['job_id'].lower()
@@ -530,7 +674,9 @@ def main():
         reclaimed_bytes = 0
         retention = retention_days()
         now = time.time()
-        with budget_lock(root, True):
+        START_DEADLINE = min(DEADLINE, began + 12)
+        check_start()
+        with budget_lock(root, True) as budget:
             try:
                 existing_info = job.lstat()
             except FileNotFoundError:
@@ -541,78 +687,50 @@ def main():
                 if stat.S_ISDIR(existing_info.st_mode):
                     raise HelperError('JOB_EXISTS', 'A job with this ID already exists; no new command was started')
                 raise HelperError('JOB_RECORD_INVALID', 'Refusing a non-directory job record; inspect the remote job directory')
-            reserved = 0
-            for candidate in root.iterdir():
-                if not candidate.is_dir() or candidate.is_symlink():
+            phase('budget_scan')
+            frozen, expires, candidates = budget_candidates(root, budget, retention, now)
+            reserved = frozen
+            pending = [job_id]
+            for candidate, record in inspect_records(candidates, retention):
+                if record is None:
                     continue
-                state_file = candidate / 'state.json'
-                reservation_file = candidate / 'reservation.json'
-                out_file = candidate / 'out'
-                try:
-                    reservation = 0
-                    candidate_state = None
-                    if state_file.exists():
-                        candidate_state = json.loads(read_regular_text(state_file))
-                    if reservation_file.exists() and (
-                        (candidate_state is None and not (candidate / 'done').exists())
-                        or (candidate_state is not None and alive(candidate_state)
-                            and candidate_state.get('version', 1) >= 4 and not (candidate / 'done').exists())
-                    ):
-                        reservation = int(json.loads(read_regular_text(reservation_file))['bytes'])
-                    # Sample retained bytes after liveness: the final write can
-                    # precede worker exit between these two observations.
-                    try:
-                        out_info = out_file.lstat()
-                    except FileNotFoundError:
-                        size = 0
-                    else:
-                        if not stat.S_ISREG(out_info.st_mode):
-                            raise ValueError('Refusing a non-regular job log')
-                        size = out_info.st_size
-                    size = max(size, reservation)
-                    marker = finished_marker(candidate)
-                    if marker is not None and retention > 0 and now - marker.stat().st_mtime > retention * 86400:
-                        shutil.rmtree(candidate)
-                        reclaimed_jobs += 1
-                        reclaimed_bytes += size
-                        continue
-                    # A reservation without state.json belongs to a helper that
-                    # died before spawning its worker. Nothing can finish it, so
-                    # reclaiming it keeps the budget usable.
-                    if (candidate_state is None and not (candidate / 'done').exists() and reservation > 0
-                            and now - candidate.lstat().st_mtime > RESERVATION_GRACE_SECONDS):
-                        shutil.rmtree(candidate)
-                        reclaimed_jobs += 1
-                        reclaimed_bytes += size
-                        continue
-                    # A lost job has no done marker, so the marker-based reaper
-                    # never sees it. Its log stopped growing when its worker
-                    # died; retention still bounds how long it may consume space.
-                    if (candidate_state is not None and not alive(candidate_state)
-                            and not (candidate / 'done').exists() and retention > 0
-                            and now - state_file.stat().st_mtime > retention * 86400):
-                        shutil.rmtree(candidate)
-                        reclaimed_jobs += 1
-                        reclaimed_bytes += size
-                        continue
-                    reserved += size
-                except (OSError, ValueError, KeyError, HelperError):
-                    raise HelperError('JOB_RECORD_INVALID', 'Cannot account for the existing job record %s; inspect the remote job directory' % candidate.name) from None
+                size, finished, expiry = record
+                if expiry is not None and expiry <= now:
+                    check_start()
+                    shutil.rmtree(candidate)
+                    reclaimed_jobs += 1
+                    reclaimed_bytes += size
+                    continue
+                reserved += size
+                if finished:
+                    frozen += size
+                    if expiry is not None:
+                        expires = min(expires, expiry)
+                else:
+                    pending.append(candidate.name)
             if reserved + limit > total_limit:
                 raise HelperError('JOB_BUDGET_EXHAUSTED', 'Remote job log budget exhausted: read and clean up finished jobs before starting another')
+            check_start()
+            # A cold scan can consume the entire admission window. Bound record
+            # creation and worker startup separately within the same RPC.
+            START_DEADLINE = min(DEADLINE, time.monotonic() + 10)
             job.mkdir(mode=0o700)
             (job / 'reservation.json').write_text(json.dumps({'bytes': limit}), encoding='utf-8')
             job_identity = job.lstat()
+            save_budget(root, budget, retention, frozen, expires, pending)
             worker = None
         try:
             (job / 'request.json').write_text(json.dumps(request), encoding='utf-8')
             with (job / 'worker.log').open('wb') as worker_log:
+                phase('worker_start')
+                check_start()
                 worker = subprocess.Popen(
-                    [sys.executable, '-I', '-X', 'utf8', '-c', WORKER, str(job), str(previous_umask)],
+                    [sys.executable, '-I', '-X', 'utf8', '-c', WORKER, str(job), str(previous_umask), str(START_DEADLINE)],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=worker_log, start_new_session=True,
                 )
-            deadline = time.monotonic() + 10
+            deadline = START_DEADLINE
+            START_DEADLINE = float('inf')
             while not (job / 'ready').exists():
                 if worker.poll() is not None or time.monotonic() >= deadline:
                     if (job / 'ready').exists():
@@ -622,9 +740,10 @@ def main():
                         detail = read_regular_text(job / 'worker_error', errors='replace').strip()
                     if not detail and (job / 'worker.log').exists():
                         detail = read_regular_text(job / 'worker.log', errors='replace').strip()
-                    raise HelperError('JOB_START_FAILED', 'Job failed to initialize; the job record was removed' + (': ' + detail if detail else ''))
+                    raise HelperError('JOB_START_FAILED', 'Job failed to initialize' + (': ' + detail if detail else ''))
                 time.sleep(0.01)
         except Exception:
+            START_DEADLINE = float('inf')
             # A worker that has not published ready cannot be observed or
             # cleaned up reliably; terminate it and remove the orphan record.
             if worker is not None:
@@ -637,15 +756,19 @@ def main():
                     worker.wait(timeout=1)
                 except Exception:
                     pass
-            with budget_lock(root, True):
+            if worker is not None and (worker.poll() is None or (job / 'launching').exists()):
+                PROGRESS['committed'] = True
+                raise
+            with budget_lock(root, True) as budget:
                 try:
                     current = job.lstat()
                     if (current.st_dev, current.st_ino) == (job_identity.st_dev, job_identity.st_ino):
-                        shutil.rmtree(job)
+                        remove_record(root, budget, job)
                 except (FileNotFoundError, NotADirectoryError):
                     pass
             raise
         PROGRESS['committed'] = True
+        phase('worker_ready')
         if wait_ms > 0:
             # A foreground run waits for the job to finish, up to its budget.
             wait_state = None
@@ -653,7 +776,7 @@ def main():
                 wait_state = json.loads(read_regular_text(job / 'state.json'))
             except (OSError, ValueError):
                 pass
-            wait_deadline = time.monotonic() + wait_ms / 1000
+            wait_deadline = min(DEADLINE - 2.5, time.monotonic() + wait_ms / 1000)
             wait_delay = 0.005
             while time.monotonic() < wait_deadline:
                 if (job / 'wait_done').exists() or (wait_state is not None and not alive(wait_state)):
@@ -665,9 +788,20 @@ def main():
         }, 'started' if wait_ms == 0 else None)
         result.pop('finished')
         result.pop('running')
-        # The start/run response itself delivers the first output page. Record
-        # its cursor so the next output/wait call remains contiguous.
-        result['read_offset'] = update_read_progress(job, {'offset': 0}, result)
+        # Account for the initial page and an optional tail in one cursor
+        # update. A gap between them must remain visible to cleanup.
+        contiguous = result['next_offset']
+        if request.get('tail') and result['status'] in ('completed', 'killed'):
+            end, limit = result['log_bytes'], request['result_limit']
+            if end > contiguous:
+                offset = max(contiguous, end - limit)
+                result = job_snapshot(job, {'offset': offset, 'limit': limit})
+                result.pop('finished')
+                result.pop('running')
+                if offset == contiguous:
+                    contiguous = result['next_offset']
+        with progress_lock(job) as progress:
+            result['read_offset'] = update_read_progress(progress, 0, contiguous)
         if reclaimed_jobs:
             result['reclaimed_jobs'] = reclaimed_jobs
             result['reclaimed_bytes'] = reclaimed_bytes
@@ -694,7 +828,8 @@ def wait_for_job(job, request):
         raise HelperError('INVALID_REQUEST', 'Invalid output offset')
     if until not in ('exit', 'output'):
         raise HelperError('INVALID_REQUEST', 'until must be exit or output')
-    deadline = time.monotonic() + wait_ms / 1000
+    phase('wait')
+    deadline = min(DEADLINE - 2.5, time.monotonic() + wait_ms / 1000)
     delay = 0.01
     while time.monotonic() < deadline:
         if (job / 'wait_done').exists() or not alive(state):
@@ -710,20 +845,63 @@ def wait_for_job(job, request):
                 pass
         time.sleep(delay)
         delay = min(0.05, delay * 1.5)
+    return state
+
+
+def check_identity(job, identity):
+    if not os.path.samestat(identity, require_job_directory(job)):
+        raise HelperError('JOB_RECORD_INVALID', 'Job changed while waiting for its lock')
+
+
+def stop_job(root, job, request, identity):
+    state = wait_for_job(job, dict(request, wait_ms=0))
+    with budget_lock(root, False):
+        check_identity(job, identity)
+        if (job / 'done').exists() or not alive(state):
+            return
+        (job / 'killed').touch()
+        PROGRESS['committed'] = True
+        signal_worker(state, signal.SIGTERM)
+    # The worker owns escalation. Other jobs can start during its grace period.
+    deadline = min(DEADLINE, time.monotonic() + 8)
+    while alive(state) and not (job / 'done').exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
 
 
 def handle_existing(root, job, request):
     # Waiting holds no budget lock: other jobs must remain startable and a
     # finished job must remain cleanable while a caller waits.
+    identity = require_job_directory(job)
     if request['action'] == 'wait':
-        require_job_directory(job)
         wait_for_job(job, request)
         request = {**request, 'action': 'output'}
-    # The shared lock blocks age-based reaping while a caller reads or kills a
-    # job. Cleanup takes the exclusive side so two cleaners cannot interleave.
-    with budget_lock(root, bool(request.get('cleanup'))):
-        require_job_directory(job)
-        return _existing_job(job, request)
+    # Acquire the per-job lock first. No global lock spans a contended
+    # cursor, its fsync, or the worker's termination grace period.
+    cleanup = bool(request.get('cleanup'))
+    if request['action'] == 'kill':
+        stop_job(root, job, request, identity)
+        with budget_lock(root, False):
+            check_identity(job, identity)
+            return _existing_job(job, request)
+    if not (job / 'state.json').exists():
+        # Don't create read_state in an abandoned reservation: that would
+        # refresh its directory mtime and restart the cleanup grace period.
+        if cleanup:
+            with budget_lock(root, True):
+                check_identity(job, identity)
+                if not (job / 'state.json').exists():
+                    return clean_reservation(job)
+        wait_for_job(job, dict(request, wait_ms=0))
+    with progress_lock(job) as progress:
+        with budget_lock(root, cleanup) as budget:
+            check_identity(job, identity)
+            result = _existing_job(job, request, progress)
+            if cleanup:
+                remove_record(root, budget, job, result['log_bytes'])
+                result['cleaned_up'] = True
+        if not cleanup:
+            result['read_offset'] = update_read_progress(progress, request.get('offset', 0), result['next_offset'])
+        return result
 
 
 def read_progress(job):
@@ -752,105 +930,72 @@ def read_progress(job):
     return value
 
 
-def update_read_progress(job, request, result, persist=True):
-    """Compute contiguous progress and optionally persist it."""
+@contextmanager
+def progress_lock(job):
+    phase('read_lock')
     path = job / 'read_state'
     flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(path, flags, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+    with os.fdopen(os.open(path, flags, 0o600), 'r+b') as progress:
+        if not stat.S_ISREG(os.fstat(progress.fileno()).st_mode):
             raise HelperError('JOB_RECORD_INVALID', 'Refusing a non-regular job read-state file')
-        with os.fdopen(fd, 'r+b') as progress:
-            fd = None
-            fcntl.flock(progress.fileno(), fcntl.LOCK_EX)
-            raw = progress.read(128)
-            if not raw.strip():
-                current = 0
-            else:
-                try:
-                    current = int(raw)
-                except ValueError:
-                    raise HelperError('JOB_RECORD_INVALID', 'Job read state is corrupt; refusing cleanup') from None
-                if current < 0:
-                    raise HelperError('JOB_RECORD_INVALID', 'Job read state is corrupt; refusing cleanup')
-            requested = request.get('offset', 0)
-            if requested <= current and result['next_offset'] > current:
-                current = result['next_offset']
-                if not persist:
-                    return current
-                progress.seek(0)
-                progress.truncate()
-                progress.write(str(current).encode('ascii'))
-                progress.flush()
-                os.fsync(progress.fileno())
+        acquire(progress, fcntl.LOCK_EX, 'job read-state')
+        yield progress
+
+
+def update_read_progress(progress, requested, next_offset, persist=True):
+    phase('read_progress')
+    raw = progress.read(128)
+    if not raw.strip():
+        current = 0
+    else:
+        try:
+            current = int(raw)
+        except ValueError:
+            raise HelperError('JOB_RECORD_INVALID', 'Job read state is corrupt; refusing cleanup') from None
+        if current < 0:
+            raise HelperError('JOB_RECORD_INVALID', 'Job read state is corrupt; refusing cleanup')
+    if requested <= current and next_offset > current:
+        current = next_offset
+        if not persist:
             return current
-    finally:
-        if fd is not None:
-            os.close(fd)
+        progress.seek(0)
+        progress.truncate()
+        progress.write(str(current).encode('ascii'))
+        progress.flush()
+        os.fsync(progress.fileno())
+    return current
 
 
-def _existing_job(job, request):
+def clean_reservation(job):
+    if time.time() - job.lstat().st_mtime <= RESERVATION_GRACE_SECONDS:
+        raise HelperError('JOB_STATE_UNAVAILABLE', 'Job worker has not published state; retry after the reservation grace period')
+    try:
+        info = (job / 'out').lstat()
+        size = info.st_size if stat.S_ISREG(info.st_mode) else 0
+    except FileNotFoundError:
+        size = 0
+    if (job / 'state.json').exists():
+        raise HelperError('JOB_RECORD_INVALID', 'Job changed while it was being cleaned up')
+    PROGRESS['committed'] = True
+    shutil.rmtree(job)
+    return {'job_id': job.name, 'status': 'lost', 'exit_code': None, 'output': '',
+            'next_offset': 0, 'has_more': False, 'log_bytes': size, 'read_offset': 0,
+            'cleaned_up': True,
+            'warning': 'the helper exited before starting its worker; the abandoned record was removed'}
+
+
+def _existing_job(job, request, progress=None):
     action = request['action']
-    state = None
-    for _ in range(100):
-        try:
-            state = json.loads(read_regular_text(job / 'state.json'))
-            break
-        except (FileNotFoundError, json.JSONDecodeError):
-            time.sleep(0.01)
-    if state is None:
-        if request.get('cleanup'):
-            # Only reservation.json exists: the helper died before its worker
-            # published state.json. After the grace period nothing can adopt
-            # the record, so cleanup removes it and frees the budget.
-            try:
-                age = time.time() - job.lstat().st_mtime
-                out_info = (job / 'out').lstat()
-                size = out_info.st_size if stat.S_ISREG(out_info.st_mode) else 0
-            except FileNotFoundError:
-                size = 0
-            except OSError:
-                age, size = 0, 0
-            if age > RESERVATION_GRACE_SECONDS:
-                # handle_existing already holds the exclusive budget lock.
-                info = job.lstat()
-                if not stat.S_ISDIR(info.st_mode) or (job / 'state.json').exists():
-                    raise HelperError('JOB_RECORD_INVALID', 'Job record changed while it was being cleaned up; inspect the remote job directory')
-                shutil.rmtree(job)
-                PROGRESS['committed'] = True
-                return {'job_id': job.name, 'status': 'lost', 'exit_code': None, 'output': '',
-                        'next_offset': 0, 'has_more': False, 'log_bytes': size, 'read_offset': 0,
-                        'cleaned_up': True,
-                        'warning': 'the helper exited before starting its worker; the abandoned record was removed'}
-        raise HelperError('JOB_STATE_UNAVAILABLE', 'Job worker did not publish a readable state; query again before taking action. A record abandoned before its worker started can be removed with cleanup after %d seconds.' % RESERVATION_GRACE_SECONDS)
-    if action == 'kill' and not (job / 'done').exists() and alive(state):
-        (job / 'killed').touch()
-        try:
-            signal_worker(state, signal.SIGTERM)
-            PROGRESS['committed'] = True
-            # The worker escalates to KILL after 3 s and finishes the record
-            # at most 5 s after the stop request.
-            deadline = time.monotonic() + 8
-            while alive(state) and not (job / 'done').exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-        except (ProcessLookupError, PermissionError):
-            pass
     # kill is a control operation, not a log read. A 4-byte snapshot still
     # advances/validates the page structure but avoids returning up to 16 KiB
     # of output the caller did not request.
     result = job_snapshot(job, request if action == 'output' else {'offset': 0, 'limit': 4})
     clean = result.pop('finished')
     result.pop('running')
-    if action == 'output':
-        # Failed cleanup returns no output page, so it must not mark that page
-        # as read. Successful cleanup deletes the record and needs no write.
-        result['read_offset'] = update_read_progress(job, request, result, persist=not request.get('cleanup'))
-    else:
-        # Control actions (kill) and waits report the contiguous cursor so the
-        # caller knows where an unread gap starts without another round trip.
+    if action == 'kill':
         result['read_offset'] = read_progress(job)
     if request.get('cleanup'):
+        result['read_offset'] = update_read_progress(progress, request.get('offset', 0), result['next_offset'], persist=False)
         if result['has_more'] or not clean:
             if result['status'] == 'running':
                 raise HelperError('JOB_NOT_CLEANABLE', 'Cleanup requires a finished job; this job is still running. Kill it or wait for it to exit')
@@ -862,9 +1007,10 @@ def _existing_job(job, request):
             # The worker died, so nothing can append to this log any more.
             # Refusing forever would let one lost job consume the whole budget.
             result['warning'] = 'the job worker is missing; the log is final but its exit status is unknown'
+        # The exclusive budget lock still guards removal. Close first so
+        # NFS need not preserve an open cursor as a hidden .nfs file.
+        progress.close()
         PROGRESS['committed'] = True
-        shutil.rmtree(job)
-        result['cleaned_up'] = True
     return result
 
 
@@ -875,7 +1021,9 @@ if __name__ == '__main__':
         except (AttributeError, ValueError):
             pass
     try:
-        print(json.dumps(main(), ensure_ascii=True))
+        response = main()
+        phase('response')
+        print(json.dumps(response, ensure_ascii=True))
     except Exception as error:
         print(ERROR_MARK + json.dumps({
             'code': error_code(error), 'message': str(error), 'committed': PROGRESS['committed'],

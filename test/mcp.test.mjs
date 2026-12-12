@@ -106,6 +106,41 @@ test('target listing, validation, and recovery are structured', () => fixture(as
   assert.match(oldConfig.structuredContent.error.message, /invalid target/)
 }))
 
+test('a tail is returned by the original helper with no second SSH request', () => fixture(async ({ value, ssh }) => {
+  for (const tail of [true, false]) {
+    const result = await value('ssh_bash', { target: 'dev', command: 'printf 12345678', limit: 4, tail })
+    assert.equal(result.output, tail ? '5678' : '1234')
+    assert.equal(result.read_offset, tail ? 8 : 4)
+    assert.equal(result.exit_code, 0)
+  }
+  const helpers = (await ssh.readLog()).filter(args => args.includes('-T') && !args.includes('-G') && args.at(-1).length > 10000)
+  assert.equal(helpers.length, 2)
+}))
+
+test('post-launch cursor failure preserves the job and forbids a replay', () => fixture(async ({ call, dir }) => {
+  const job_id = crypto.randomUUID()
+  const command = 'mkdir "$REMOTE_SSH_JOB_DIR/' + job_id + '/read_state"; printf executed'
+  const result = await call('ssh_bash', { target: 'dev', job_id, command })
+  assert.equal(await readFile(join(dir, 'jobs', job_id, 'out'), 'utf8'), 'executed')
+  const { error } = result.structuredContent
+  assert.equal(error.retry_safe, false)
+  assert.doesNotMatch(error.message, /not started/)
+  assert.equal(error.recovery.tool, 'ssh_job')
+  assert.equal(error.recovery.arguments.job_id, job_id)
+}))
+
+test('a cancelled MCP request leaves a launched job recoverable by its original UUID', () => fixture(async ({ client, value }) => {
+  const job_id = crypto.randomUUID()
+  await value('ssh_bash', { target: 'dev', command: 'true' })
+  await assert.rejects(client.callTool({ name: 'ssh_bash', arguments: {
+    target: 'dev', job_id, command: 'sleep 1.6; printf finished',
+  } }, { timeout: 1000 }), { code: 'REQUEST_TIMEOUT' })
+  const recovered = await value('ssh_job', { target: 'dev', action: 'wait', job_id, timeout_ms: 4000 })
+  assert.equal(recovered.exit_code, 0)
+  assert.equal(recovered.output, 'finished')
+  assert.equal(recovered.status, 'completed')
+}))
+
 test('a large run reports the contiguous read offset and keeps cleanup reachable', () => fixture(async ({ value, call }) => {
   const run = await value('ssh_bash', { target: 'dev', command: 'seq 1 40000', limit: 65536, timeout_ms: 60000 })
   assert.equal(run.status, 'completed')

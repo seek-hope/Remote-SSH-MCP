@@ -68,10 +68,13 @@ export async function readyTarget(target, signal, verifyEndpoint = verifyTargetE
     throw await remoteFailure(result.cause ?? new Error(result.error), endpoint, signal, true)
   }
   signal?.throwIfAborted()
-  return endpoint
+  return result.mode === 'bypass' ? { ...endpoint, controlPersist: 0 } : endpoint
 }
 
 export async function remoteFailure(error, target, signal, beforeStart = false) {
+  if (error?.code === 'SSH_TIMEOUT') {
+    return new ToolError('SSH_TIMEOUT', error.message, { retrySafe: beforeStart, details: error.details, cause: error })
+  }
   if (target.backend === 'openssh') {
     if (error instanceof ToolError) return error
     const message = error?.message ?? String(error)

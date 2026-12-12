@@ -32,6 +32,37 @@ const controlDir = () => {
 
 /** In-flight ControlMaster warm-ups, one per ssh destination. */
 const masterWarmers = new Map()
+const shutdown = new AbortController()
+const sshChildren = new Set()
+
+function sshSignal(signal) {
+  return signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal
+}
+
+function spawnSsh(command, args, options) {
+  const child = spawn(command, args, options)
+  const closed = new Promise(resolve => child.once('close', resolve))
+  sshChildren.add(closed)
+  closed.then(() => sshChildren.delete(closed))
+  return child
+}
+
+/** CLI lifetime only: a cancelled request must leave shared warm-ups intact. */
+export async function shutdownSsh() {
+  shutdown.abort()
+  await Promise.allSettled([...masterWarmers.values(), ...sshChildren])
+}
+
+// A responsive mux control socket does not prove a remote session can open.
+// Only a successful remote probe can clear a timeout for this destination.
+const suspectMasters = new Map()
+const MASTER_COOLDOWN_MS = 30_000
+const BYPASS = { ok: true, mode: 'bypass' }
+
+function quarantineMaster(key) {
+  masterHealth.delete(key)
+  suspectMasters.set(key, { retryAt: Date.now() + MASTER_COOLDOWN_MS, bypassed: false })
+}
 
 /** A short-lived performance hint only; a real transport result always wins. */
 const masterHealth = new Map()
@@ -313,9 +344,10 @@ function decodeTail(chunks, total, cap) {
  * timeout without an acceptable answer.
  */
 async function runSshG(spec, { timeoutMs, accept, signal }) {
-  if (signal?.aborted) throw new Error('aborted')
+  signal = sshSignal(signal)
+  if (signal.aborted) throw new Error('aborted')
   return new Promise((resolve, reject) => {
-    const child = spawn(spec.command, ['-G', ...spec.args], {
+    const child = spawnSsh(spec.command, ['-G', ...spec.args], {
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
@@ -418,18 +450,18 @@ export function keepTail(chunks, byteCount, chunk, cap) {
  * mechanics used by sshExec. A race between abort, timeout, spawn
  * error and close settles exactly once.
  *
- * - `onTimeout` (optional): return the Error to reject with. When omitted, a
- *   timeout only kills the child and lets `close` settle.
+ * - `onTimeout` returns the Error to reject with, using only safe counters.
  * - `onClose` receives the collected streams and a `settle` handle
  *   (`resolve`/`reject`) so each caller maps the transport result its own way.
  */
 function runSshChild(spec, { stdin, signal, timeoutMs, maxStdout, maxStderr, wipeStdin, onTimeout, onClose, onStdout, onStderr }) {
+  signal = sshSignal(signal)
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
+    if (signal.aborted) {
       if (wipeStdin && Buffer.isBuffer(stdin)) stdin.fill(0)
       return reject(new Error('aborted'))
     }
-    const child = spawn(spec.command, spec.args, {
+    const child = spawnSsh(spec.command, spec.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     })
@@ -441,7 +473,6 @@ function runSshChild(spec, { stdin, signal, timeoutMs, maxStdout, maxStderr, wip
     let errBytes = 0
     let outTotal = 0
     let errTotal = 0
-    let timedOut = false
     let settled = false
     const killTree = () => {
       if (child.pid === undefined) return
@@ -473,19 +504,24 @@ function runSshChild(spec, { stdin, signal, timeoutMs, maxStdout, maxStderr, wip
       fn(val)
     }
     const onAbort = () => { invalidateMasterHealth(); killTree(); releasePipes(); finish(reject, new Error('aborted')) }
-    const timer = timeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true
-          killTree()
-          releasePipes()
-          if (onTimeout) {
-            invalidateMasterHealth()
-            finish(reject, onTimeout())
-          }
-        }, timeoutMs)
-      : undefined
+    let drainTimer
+    const timeout = (drainExpired = false) => {
+      if (settled) return
+      const exited = child.exitCode !== null || child.signalCode !== null
+      invalidateMasterHealth()
+      killTree()
+      releasePipes()
+      finish(reject, onTimeout({ outTotal, errTotal, exited, drainExpired }))
+    }
+    const timer = timeoutMs > 0 ? setTimeout(timeout, timeoutMs) : undefined
+    child.once('exit', () => {
+      // An inherited pipe can stay open indefinitely after ssh exits. Drain
+      // queued output briefly; without EOF even valid-looking JSON is partial.
+      if (!settled && timeoutMs > 0) drainTimer = setTimeout(timeout, 1000, true)
+    })
     const cleanup = () => {
-      if (timer) clearTimeout(timer)
+      clearTimeout(timer)
+      clearTimeout(drainTimer)
       signal?.removeEventListener('abort', onAbort)
     }
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -521,8 +557,9 @@ function runSshChild(spec, { stdin, signal, timeoutMs, maxStdout, maxStderr, wip
       finish(reject, new Error(`ssh spawn failed: ${e.message}`))
     })
     child.on('close', (transportCode) => {
+      if (settled) return
       onClose({
-        transportCode, timedOut, settled, outChunks, errChunks, errHeadChunks, outTotal, errTotal, outBytes, errBytes,
+        transportCode, outChunks, errChunks, errHeadChunks, outTotal, errTotal,
         settle: { resolve: (v) => finish(resolve, v), reject: (e) => finish(reject, e) },
       })
     })
@@ -568,7 +605,15 @@ export async function sshExec(opts) {
   } = opts
   const wipe = () => { if (wipeStdin && Buffer.isBuffer(stdin)) stdin.fill(0) }
   let spec
+  let key
   try {
+    if (process.platform !== 'win32' && effectiveControlPersist(opts) > 0) {
+      key = masterKey(opts)
+      if (suspectMasters.has(key) && !opts.recoveryProbe) {
+        opts = { ...opts, controlPersist: 0 }
+        key = undefined
+      }
+    }
     spec = await sshSpawn(opts, command)
   } catch (error) {
     invalidateMasterHealth()
@@ -594,11 +639,20 @@ export async function sshExec(opts) {
   return runSshChild(spec, {
     stdin, signal, timeoutMs, maxStdout, maxStderr, wipeStdin,
     onStderr,
-    onTimeout: () => new Error(`ssh timeout after ${timeoutMs}ms: ${command.slice(0, 120)}`),
-    onClose: ({ transportCode, timedOut, settled, outChunks, errChunks, errHeadChunks, outTotal, errTotal, settle }) => {
-      // A timeout/abort already settled the promise; the late close must not
-      // change the transport diagnosis after the caller has moved on.
-      if (timedOut || settled) return
+    onTimeout: ({ outTotal, errTotal, exited, drainExpired }) => {
+      if (key) quarantineMaster(key)
+      const error = new Error(drainExpired
+        ? 'ssh timeout: output pipes remained open for 1000ms after ssh exited; response incomplete'
+        : `ssh timeout after ${timeoutMs}ms`)
+      error.code = 'SSH_TIMEOUT'
+      error.timeoutMs = timeoutMs
+      error.details = {
+        timeout_ms: timeoutMs, stdout_bytes: outTotal, stderr_bytes: errTotal,
+        ssh_exited: exited, control_master: key ? 'auto' : 'disabled',
+      }
+      return error
+    },
+    onClose: ({ transportCode, outChunks, errChunks, errHeadChunks, outTotal, errTotal, settle }) => {
       const stderrInfo = decodeTail(errChunks, errTotal, maxStderr)
       const stderr = stderrInfo.text
       const stderrHead = Buffer.concat(errHeadChunks).toString('utf8')
@@ -620,7 +674,7 @@ export async function sshExec(opts) {
       if (outTotal > maxStdout) {
         return settle.resolve(Buffer.concat([Buffer.from(`[output truncated to last ${maxStdout} bytes]\n`), out]))
       }
-      if (effectiveControlPersist(opts) > 0) recordMasterHealth(masterKey(opts))
+      if (key && !suspectMasters.has(key)) recordMasterHealth(key)
       settle.resolve(out)
     },
   })
@@ -652,6 +706,7 @@ const MAX_CONTROL_OUTPUT = 64 * 1024
  * control-directory setup failure.
  */
 export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false, signal, resolvedSocket } = {}) {
+  signal = sshSignal(signal)
   if (op !== 'check' && op !== 'exit') throw new Error(`sshControl: unsupported operation "${op}"`)
   if (process.platform === 'win32') {
     return { code: 255, stdout: '', stderr: 'ControlMaster control operations are not supported on Windows' }
@@ -691,7 +746,7 @@ export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false
     let errTotal = 0
     let settled = false
     let timer
-    const child = spawn('ssh', args, {
+    const child = spawnSsh('ssh', args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, LC_ALL: 'C' },
       detached: process.platform !== 'win32',
@@ -717,7 +772,7 @@ export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false
       const out = decodeTail(outChunks, outTotal, MAX_CONTROL_OUTPUT).text
       const err = decodeTail(errChunks, errTotal, MAX_CONTROL_OUTPUT).text
       if (op === 'exit' || code !== 0) masterHealth.delete(key)
-      else if (ttl > 0) recordMasterHealth(key)
+      else if (ttl > 0 && !suspectMasters.has(key)) recordMasterHealth(key)
       resolve({ code, stdout: out, stderr: extra?.aborted && !err ? 'aborted' : err, ...extra })
     }
     const onAbort = () => {
@@ -727,7 +782,8 @@ export async function sshControl(target, op, timeoutMs = 20_000, { fresh = false
     signal?.addEventListener('abort', onAbort, { once: true })
     timer = setTimeout(() => {
       killTree()
-      done(null)
+      quarantineMaster(key)
+      done(null, { timedOut: true, timeoutMs, stdout: '', stderr: `ssh -O ${op} timed out after ${timeoutMs}ms` })
     }, timeoutMs)
     child.stdout.on('data', (d) => {
       if (settled) return
@@ -770,19 +826,28 @@ async function warmControlMaster(target) {
   assertControlPathLength(socket)
   return withStoreLock(socket, async () => {
     const existing = await sshControl(target, 'check', 10_000, { fresh: true, resolvedSocket: socket })
+    if (existing.aborted) throw new Error('aborted')
+    if (existing.timedOut) return BYPASS
     if (existing.code === 0) return { ok: true, mode: 'reused', detail: (existing.stderr || existing.stdout).trim() }
-    await removeStaleControlSocket(target, socket, existing)
-    return establishControlMaster(target, socket)
-  }, { timeoutMs: 40_000 })
+    const result = await removeStaleControlSocket(target, socket, existing)
+    return result ?? establishControlMaster(target, socket)
+  }, { timeoutMs: 40_000, signal: shutdown.signal })
+}
+
+function staleSocket(result) {
+  return result.code === 255 && /Control socket connect\([^\n]*\): (?:Connection refused|No such file or directory)/i.test(result.stderr)
 }
 
 /** OpenSSH auto mode disables multiplexing when a dead socket is still present. */
 async function removeStaleControlSocket(target, socket, checked) {
-  if (checked.code !== 255 || !/Control socket connect\([^\n]*\): (?:Connection refused|No such file or directory)/i.test(checked.stderr)) return
+  if (!staleSocket(checked)) return
   // Another process may have won the race and published a live master between
   // the check and the unlink. Re-confirm before removing user-visible state.
   const confirm = await sshControl(target, 'check', 10_000, { fresh: true, resolvedSocket: socket })
-  if (confirm.code === 0) return
+  if (confirm.aborted) throw new Error('aborted')
+  if (confirm.timedOut) return BYPASS
+  if (confirm.code === 0) return { ok: true, mode: 'reused', detail: (confirm.stderr || confirm.stdout).trim() }
+  if (!staleSocket(confirm)) return BYPASS
   let info
   try {
     info = await lstat(socket)
@@ -813,31 +878,52 @@ export async function ensureControlMaster(target, options = {}) {
   }
   if (effectiveControlPersist(target) <= 0) return { ok: true, mode: 'disabled', detail: 'ControlPersist is disabled' }
 
-  let existing
+  let key
+  let suspect
   try {
-    existing = await sshControl(target, 'check', 10_000, { signal })
+    key = masterKey(target)
+    suspect = suspectMasters.get(key)
+    if (shutdown.signal.aborted) return { ok: false, mode: 'aborted', error: 'aborted' }
+    if (suspect) {
+      if (!suspect.bypassed || Date.now() < suspect.retryAt) {
+        suspect.bypassed = true
+        return BYPASS
+      }
+    } else {
+      const existing = await sshControl(target, 'check', 10_000, { signal })
+      if (signal?.aborted || shutdown.signal.aborted || existing.aborted) return { ok: false, mode: 'aborted', error: 'aborted' }
+      if (existing.timedOut || suspectMasters.has(key)) return BYPASS
+      if (existing.code === 0) return { ok: true, mode: 'reused', detail: existing.stdout.trim() }
+    }
   } catch (error) {
     return { ok: false, mode: 'unexpected', error: String(error?.message ?? error), cause: error }
   }
-  if (signal?.aborted || existing.aborted) return { ok: false, mode: 'aborted', error: 'aborted' }
-  if (existing.code === 0) return { ok: true, mode: 'reused', detail: existing.stdout.trim() }
 
-  const key = masterKey(target)
   const inFlight = masterWarmers.get(key)
-  if (inFlight !== undefined) return waitForWarm(inFlight.promise, signal)
-  const warm = { promise: undefined }
-  warm.promise = warmControlMaster(target)
+  if (inFlight) return waitForWarm(inFlight, signal)
+  const warm = (suspect ? recoverMaster(target, key, suspect) : warmControlMaster(target))
     .catch((error) => ({
       ok: false,
       mode: 'unexpected',
       error: String(error?.message ?? error),
       cause: error,
     }))
-    .finally(() => {
-      if (masterWarmers.get(key) === warm) masterWarmers.delete(key)
-    })
+    .finally(() => masterWarmers.delete(key))
   masterWarmers.set(key, warm)
-  return waitForWarm(warm.promise, signal)
+  return waitForWarm(warm, signal)
+}
+
+async function recoverMaster(target, key, suspect) {
+  const result = await establishControlMaster(target, undefined, true)
+  // A newer timeout supersedes even a successful concurrent probe.
+  if (suspectMasters.get(key) !== suspect) return BYPASS
+  if (!result.ok) {
+    quarantineMaster(key)
+    return BYPASS
+  }
+  suspectMasters.delete(key)
+  recordMasterHealth(key)
+  return result
 }
 
 function waitForWarm(promise, signal) {
@@ -853,7 +939,7 @@ function waitForWarm(promise, signal) {
   })
 }
 
-async function establishControlMaster(target, resolvedSocket) {
+async function establishControlMaster(target, resolvedSocket, recoveryProbe = false) {
   const persist = effectiveControlPersist(target)
   if (persist <= 0) return { ok: true, mode: 'disabled' }
   try {
@@ -865,7 +951,8 @@ async function establishControlMaster(target, resolvedSocket) {
       command: 'true',
       controlPersist: persist,
       resolvedSocket,
-      timeoutMs: 20_000,
+      recoveryProbe,
+      timeoutMs: recoveryProbe ? 5000 : 20_000,
     })
     return { ok: true, mode: 'started' }
   } catch (error) {

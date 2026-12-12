@@ -5,6 +5,28 @@ import { installFakeSsh } from './helpers.mjs'
 
 const MiB = 1024 * 1024
 
+test('sshExec rejects incomplete output from inherited pipes with safe timeout diagnostics', async () => {
+  const fake = await installFakeSsh()
+  process.env.FAKE_SSH_HOLD_STDERR = '1'
+  process.env.FAKE_SSH_STDOUT = '{"ok":true}'
+  process.env.FAKE_SSH_STDERR = 'secret diagnostic'
+  try {
+    await assert.rejects(sshExec({ target: 'h', command: 'private command', controlPersist: 0, timeoutMs: 5000 }), error => {
+      assert.equal(error.code, 'SSH_TIMEOUT')
+      assert.equal(error.timeoutMs, 5000)
+      assert.match(error.message, /response incomplete/)
+      assert.doesNotMatch(`${error.message} ${JSON.stringify(error)}`, /private command|secret diagnostic/)
+      assert.deepEqual(error.details, {
+        timeout_ms: 5000, stdout_bytes: 11, stderr_bytes: 17, ssh_exited: true, control_master: 'disabled',
+      })
+      return true
+    })
+    assert.equal((await fake.readLog()).length, 1)
+  } finally {
+    await fake.cleanup()
+  }
+})
+
 test('keepTail bounds the buffer to cap and keeps the tail', () => {
   const chunks = []
   let total = 0

@@ -32,6 +32,9 @@ const JOB_CODES = {
   REMOTE_PLATFORM_UNSUPPORTED: 'REMOTE_PLATFORM_UNSUPPORTED',
   OFFSET_OUT_OF_RANGE: 'OFFSET_OUT_OF_RANGE',
   JOB_BUDGET_EXHAUSTED: 'JOB_BUDGET_EXHAUSTED',
+  JOB_ADMISSION_TIMEOUT: 'JOB_ADMISSION_TIMEOUT',
+  JOB_LOCK_TIMEOUT: 'JOB_LOCK_TIMEOUT',
+  JOB_STATE_UNAVAILABLE: 'JOB_STATE_UNAVAILABLE',
   REMOTE_CONFIG_INVALID: 'REMOTE_CONFIG_INVALID',
 }
 /** A failure after the helper committed, or an ID collision, leaves a record. */
@@ -67,9 +70,19 @@ export async function remoteJob(target, request, signal, timeoutMs = 120_000, pa
     password?.fill(0)
     throw new ToolError('INVALID_SUDO_PASSWORD', 'The sudo password must not contain NUL or newline characters.', { retrySafe: true })
   }
+  request = { ...request, trace: true, budget_ms: Math.max(1, timeoutMs - 2000) }
   const payload = password === undefined ? JSON.stringify(request) : Buffer.concat([password, Buffer.from('\n'), Buffer.from(JSON.stringify(request))])
   password?.fill(0)
-  const stderr = helperStderr()
+  let phase = 'ssh_or_interpreter'
+  let partial = ''
+  const stderr = helperStderr(chunk => {
+    const lines = (partial + chunk.toString('utf8')).split('\n')
+    partial = lines.pop().slice(-80)
+    for (const line of lines) {
+      const match = /^__REMOTE_SSH_PHASE__([a-z_]{1,32})$/.exec(line)
+      if (match) phase = match[1]
+    }
+  })
   try {
     const output = await sshExec({
       target: target.ssh, hostName: target.hostName, port: target.port, backend: target.backend, controlPersist: target.controlPersist,
@@ -77,9 +90,16 @@ export async function remoteJob(target, request, signal, timeoutMs = 120_000, pa
       stdin: payload, wipeStdin: password !== undefined, signal, timeoutMs,
       onStderr: stderr.collect,
     })
-    return parseRemoteJson(output, 'job')
+    const result = parseRemoteJson(output, 'job')
+    if (result?.job_id !== request.job_id || typeof result.status !== 'string') {
+      throw new ToolError('INVALID_REMOTE_RESPONSE', 'Unexpected job identity or status in the helper response.')
+    }
+    return result
   } catch (error) {
-    // The transport error carries the helper's own diagnosis for the caller.
+    if (error.code === 'SSH_TIMEOUT') {
+      error.details = { ...error.details, phase }
+      error.message += ' (last observed phase: ' + phase + ')'
+    }
     if (stderr.failure !== undefined) rememberHelperFailure(error, stderr.failure)
     throw error
   } finally {
@@ -175,16 +195,21 @@ function sudoFailure(error, target) {
   return undefined
 }
 
-async function remoteJobWithSudo(target, request, signal, timeoutMs) {
+async function remoteJobWithSudo(target, request, signal, deadline) {
+  const remaining = () => {
+    const ms = Math.floor(deadline - performance.now())
+    if (ms < 5000) throw new ToolError('REQUEST_DEADLINE', 'Insufficient request time left to launch the helper. No new job was started.', { retrySafe: true })
+    return ms - 250
+  }
   try {
-    return await remoteJob(target, request, signal, timeoutMs)
+    return await remoteJob(target, request, signal, remaining())
   } catch (error) {
     const failure = sudoFailure(error, target)
     if (failure?.code !== 'SUDO_AUTH_REQUIRED' || !failure.retrySafe) throw error
     const identity = `${target.resolved_host ?? target.ssh}\0${target.remote_user ?? ''}\0${target.resolved_port ?? target.port ?? 22}`
     const prompt = () => obtainPassword(target, {
       ttlMs: sudoCacheTtlMs(),
-      promptTimeoutMs: 150_000,
+      promptTimeoutMs: remaining() - 4000,
       identity,
       signal,
       validate: (password, validationSignal) => verifySudoPassword(target, password, validationSignal),
@@ -198,7 +223,7 @@ async function remoteJobWithSudo(target, request, signal, timeoutMs) {
       try {
         // remoteJob wipes the buffer it receives, so hand it a copy: the
         // credential must survive one retry within this call.
-        const result = await remoteJob(target, request, signal, timeoutMs, Buffer.from(credential.password))
+        const result = await remoteJob(target, request, signal, remaining(), Buffer.from(credential.password))
         credential.password.fill(0)
         return result
       } catch (error) {
@@ -227,6 +252,7 @@ async function remoteJobWithSudo(target, request, signal, timeoutMs) {
 
 /** The client round trip must finish inside common 60 s MCP request limits. */
 const DEFAULT_WAIT_MS = 50_000
+export const JOB_RPC_MS = 55_000
 
 function validateCommand(args, name) {
   const a = checkArgs(name, args, {
@@ -262,7 +288,7 @@ export function makeSshCommandTool(target, principal = 'user') {
         action: { enum: ['run', 'start'], description: 'run (default) waits for completion up to timeout_ms; start returns immediately.' },
         command: { type: 'string', minLength: 1, description: 'Non-interactive bash command executed on the remote target.' },
         workdir: { type: 'string', description: 'Remote working directory; defaults to the configured target workdir.' },
-        timeout_ms: { type: 'integer', minimum: 1, maximum: 600000, description: 'For run, how long to wait for completion; default 50000. The job keeps running after a timeout.' },
+        timeout_ms: { type: 'integer', minimum: 1, maximum: 600000, description: 'For run, how long to wait for completion; default 50000. May return running sooner to fit the 55 s total request budget; resume with ssh_job wait.' },
         stdin: { type: 'string', description: 'Optional UTF-8 input, sent then closed; maximum 4 MiB.' },
         limit: { type: 'integer', minimum: 4, maximum: 65536, description: 'Output page bytes in the first response; default 16384. A finished run then returns the last limit bytes, or a page from read_offset when the remaining log fits, so cleanup stays reachable.' },
         tail: { type: 'boolean', description: 'For run, return the last limit bytes instead of the first page once the job has finished; default true.' },
@@ -273,7 +299,7 @@ export function makeSshCommandTool(target, principal = 'user') {
     output: jobOutput,
     annotations: { readOnlyHint: false, destructiveHint: true },
     validate,
-    async execute(args, { signal }) {
+    async execute(args, { signal, deadline = performance.now() + JOB_RPC_MS }) {
       const a = validate(args)
       const jobId = a.job_id ?? randomUUID()
       const waitMs = a.action === 'start' ? 0 : a.timeout_ms ?? DEFAULT_WAIT_MS
@@ -283,27 +309,10 @@ export function makeSshCommandTool(target, principal = 'user') {
         result = await remoteJobWithSudo(target, {
           action: 'start', job_id: jobId, workdir: resolveRemote(a.workdir ?? '.', target.workdir),
           command: a.command, stdin: a.stdin, wait_ms: waitMs,
-          // A finished job is usually read from its tail: build failures print
-          // their diagnosis at the end. A running job starts at offset 0.
+          tail: a.action === 'run' && a.tail !== false,
           result_limit: a.action === 'start' ? 4 : limit,
-        }, signal, waitMs + 30_000)
-        if (a.action === 'run' && a.tail !== false && result.status !== 'running' && result.status !== 'started') {
-          const logBytes = result.log_bytes ?? 0
-          const readOffset = result.read_offset ?? 0
-          // Prefer a page that runs from the contiguous cursor to the end: it
-          // still shows the diagnosis at the tail and leaves no unread gap, so
-          // cleanup stays reachable. A larger gap falls back to the last page
-          // and the caller pages on from read_offset.
-          const start = logBytes <= limit ? 0
-            : logBytes - readOffset <= limit ? readOffset : logBytes - limit
-          if (logBytes > readOffset && (result.next_offset ?? 0) < logBytes) {
-            result = await remoteJobWithSudo(target, {
-              action: 'output', job_id: jobId, offset: start, limit,
-            }, signal, 120_000)
-          }
-        }
+        }, signal, deadline)
       } catch (error) {
-        if (error instanceof ToolError) throw error
         const privilegedError = sudoFailure(error, target)
         if (privilegedError) throw privilegedError
         const helper = helperFailure(error)
@@ -316,13 +325,15 @@ export function makeSshCommandTool(target, principal = 'user') {
               : {}),
             context: helper.code === 'JOB_EXISTS'
               ? ` Job ${jobId} already exists for ${target.name} (${principal}); no new command was started.`
-              : ' The command was not started.',
+              : helper.committed
+                ? ` Job ${jobId} may have executed; inspect it before retrying.`
+                : ' The command was not started.',
           })
         }
-        const classified = await remoteFailure(error, target, signal, false)
+        const classified = error instanceof ToolError ? error : await remoteFailure(error, target, signal, false)
         if (!classified.retrySafe) {
           classified.message += ` Command may have started job ${jobId}; query it with ssh_job before retrying.`
-          classified.recovery ??= { tool: 'ssh_job', arguments: { action: 'output', target: target.name, principal, job_id: jobId } }
+          classified.recovery = { tool: 'ssh_job', arguments: { action: 'output', target: target.name, principal, job_id: jobId } }
         }
         throw classified
       }
@@ -360,7 +371,7 @@ export function makeSshJobTool(target) {
         job_id: { type: 'string', description: 'UUID returned by ssh_bash or ssh_root.' },
         offset: { type: 'integer', minimum: 0, description: 'Output byte offset; pass next_offset for output pages and read_offset for cleanup when a run tail skipped bytes.' },
         limit: { type: 'integer', minimum: 4, maximum: 65536, description: 'Output page bytes; default 16384.' },
-        timeout_ms: { type: 'integer', minimum: 1, maximum: 600000, description: 'For wait, maximum wait for the requested condition; default 50000.' },
+        timeout_ms: { type: 'integer', minimum: 1, maximum: 600000, description: 'For wait, maximum wait for the requested condition; default 50000. May return earlier to fit the 55 s total request budget.' },
         until: { enum: ['exit', 'output'], description: 'For wait: exit (default) waits for completion; output returns on new output.' },
       },
       required: ['action', 'job_id'],
@@ -368,7 +379,7 @@ export function makeSshJobTool(target) {
     output: jobOutput,
     annotations: { readOnlyHint: false, destructiveHint: true },
     validate,
-    async execute(args, { signal }) {
+    async execute(args, { signal, deadline = performance.now() + JOB_RPC_MS }) {
       const a = validate(args)
       const waitMs = a.action === 'wait' ? a.timeout_ms ?? DEFAULT_WAIT_MS : 0
       const request = a.action === 'kill'
@@ -381,7 +392,7 @@ export function makeSshJobTool(target) {
           }
       let result
       try {
-        result = await remoteJobWithSudo(target, request, signal, waitMs + (a.action === 'wait' ? 30_000 : 120_000))
+        result = await remoteJobWithSudo(target, request, signal, deadline)
       } catch (error) {
         if (error instanceof ToolError) throw error
         const privilegedError = sudoFailure(error, target)

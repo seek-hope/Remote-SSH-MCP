@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util'
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
 import { createServer } from './server.js'
 import { clearAllSudoPasswords } from './sudocache.js'
+import { shutdownSsh } from './ssh.js'
 
 try {
   const { values } = parseArgs({ options: { targets: { type: 'string' }, help: { type: 'boolean', short: 'h' } } })
@@ -18,11 +19,11 @@ try {
       if (closing) return
       closing = true
       clearAllSudoPasswords()
-      try { await handle.close() } catch { /* closing */ }
+      await Promise.allSettled([shutdownSsh(), handle.close()])
       process.exit(0)
     }
-    process.once('SIGINT', close)
-    process.once('SIGTERM', close)
+    process.on('SIGINT', close)
+    process.on('SIGTERM', close)
     process.stdin.once('end', close)
   }
 } catch (error) {

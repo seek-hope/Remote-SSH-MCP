@@ -658,6 +658,168 @@ test('output at the limit completes; one extra byte stops the producer without g
   }
 })
 
+async function withHeldLock(path, run) {
+  const holder = spawn('python3', ['-c', [
+    'import fcntl, sys',
+    'with open(sys.argv[1], "a+") as handle:',
+    '    fcntl.flock(handle, fcntl.LOCK_EX)',
+    '    print("locked", flush=True)',
+    '    sys.stdin.read()',
+  ].join('\n'), path], { timeout: 8000 })
+  const closed = new Promise(resolve => holder.once('close', resolve))
+  try {
+    assert.equal(await Promise.race([closed, new Promise(resolve => holder.stdout.once('data', () => resolve('locked')))]), 'locked')
+    await run()
+  } finally {
+    holder.stdin.end()
+    await closed
+  }
+}
+
+test('an expired admission deadline refuses launch and a short wait budget keeps the job', linux, async () => fixture(async ({ dir, invoke }) => {
+  const start = { action: 'start', command: 'sleep 0.5; printf ok', workdir: dir, wait_ms: 50000 }
+  await assert.rejects(invoke({ ...start, budget_ms: 0 }), /JOB_ADMISSION_TIMEOUT.*"committed": false/)
+  const running = await invoke({ ...start, budget_ms: 2500 })
+  assert.equal(running.status, 'running')
+  assert.equal((await invoke({ action: 'wait', wait_ms: 2000 })).output, 'ok')
+}))
+
+test('slow admission leaves a separate worker window capped by the RPC budget', linux, async () => fixture(async ({ dir, env }) => {
+  const simulate = `
+import runpy, subprocess, sys, time
+helper = runpy.run_path(sys.argv[1])
+clock = time.monotonic
+spawn = subprocess.Popen
+def began():
+    time.monotonic = clock
+    return clock() - 11
+def check(argv, **options):
+    remaining = float(argv[-1]) - clock()
+    assert float(sys.argv[2]) < remaining <= float(sys.argv[3]), remaining
+    return spawn(argv, **options)
+time.monotonic = began
+subprocess.Popen = check
+assert helper['main']()['output'] == 'ok'
+`
+  for (const [budget_ms, min, max] of [[55000, 9, 10], [16000, 4, 5]]) {
+    const proc = exec('python3', ['-c', simulate, script, String(min), String(max)], { env, timeout: 5000 })
+    proc.child.stdin.end(JSON.stringify({ job_id: randomUUID(), action: 'start', command: 'printf ok', workdir: dir, wait_ms: 1500, budget_ms }))
+    await proc
+  }
+}))
+
+test('failed pre-launch worker releases its reservation without invalidating the budget', linux, async () => fixture(async ({ dir, env, job_id, invoke }) => {
+  const root = env.REMOTE_SSH_JOB_DIR
+  const proc = exec('python3', ['-c', "import runpy, sys; sys.executable = '/bin/false'; runpy.run_path(sys.argv[1], run_name='__main__')", script], { env, timeout: 5000 })
+  proc.child.stdin.end(JSON.stringify({ job_id, action: 'start', command: 'touch unexpected', workdir: dir }))
+  await assert.rejects(proc, /JOB_START_FAILED.*"committed": false/)
+  await assert.rejects(stat(join(dir, 'unexpected')), { code: 'ENOENT' })
+  await assert.rejects(stat(join(root, job_id)), { code: 'ENOENT' })
+  const budget = join(root, '.budget')
+  const cache = JSON.parse(await readFile(budget))
+  assert.deepEqual(cache.pending, [])
+  assert.equal(cache.generation, Number((await stat(root, { bigint: true })).mtimeNs))
+  assert.equal((await invoke({ action: 'start', command: 'printf ok', workdir: dir, wait_ms: 1500 })).output, 'ok')
+  assert.equal(JSON.parse(await readFile(budget)).expires, cache.expires)
+}))
+
+test('a stalled admission fails within the lock budget without launching later', linux, async () => fixture(async ({ dir, env, invoke, job_id }) => {
+  await mkdir(env.REMOTE_SSH_JOB_DIR)
+  const start = { action: 'start', command: 'touch late', workdir: dir, wait_ms: 50000 }
+  await withHeldLock(join(env.REMOTE_SSH_JOB_DIR, '.budget'), async () => {
+    const began = Date.now()
+    await assert.rejects(invoke(start), /JOB_LOCK_TIMEOUT.*job budget.*"committed": false/)
+    assert.ok(Date.now() - began < 4000)
+  })
+  await assert.rejects(stat(join(env.REMOTE_SSH_JOB_DIR, job_id)), { code: 'ENOENT' })
+  await assert.rejects(stat(join(dir, 'late')), { code: 'ENOENT' })
+  assert.equal((await invoke({ ...start, command: 'printf ok' })).output, 'ok')
+}))
+
+test('a blocked cursor leaves the budget available to unrelated starts', linux, async () => fixture(async ({ dir, env, invoke, job_id }) => {
+  const start = { action: 'start', command: 'printf ok', workdir: dir, wait_ms: 1000 }
+  await invoke(start)
+  await withHeldLock(join(env.REMOTE_SSH_JOB_DIR, job_id, 'read_state'), async () => {
+    const reader = exec('python3', [script], { env, timeout: 5000 })
+    const locked = new Promise(resolve => reader.child.stderr.on('data', data => {
+      if (String(data).includes('__REMOTE_SSH_PHASE__read_lock')) resolve()
+    }))
+    reader.child.stdin.end(JSON.stringify({ job_id, action: 'output', trace: true }))
+    const failed = assert.rejects(reader, /JOB_LOCK_TIMEOUT.*read-state/)
+    await Promise.race([locked, failed])
+    const other = await invoke({ ...start, job_id: randomUUID() })
+    assert.equal(other.output, 'ok')
+    assert.equal(reader.child.exitCode, null, 'new job finished before the reader timed out')
+    await failed
+  })
+  assert.equal((await invoke({ action: 'output' })).output, 'ok')
+}))
+
+test('a disconnected response pipe cancels a queued start before admission', linux, async () => fixture(async ({ dir, env, job_id }) => {
+  await mkdir(env.REMOTE_SSH_JOB_DIR)
+  const queued = spawn('python3', [script], { env, timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'] })
+  const closed = new Promise(resolve => queued.once('close', resolve))
+  let diagnostic = ''
+  await withHeldLock(join(env.REMOTE_SSH_JOB_DIR, '.budget'), async () => {
+    const blocked = new Promise(resolve => queued.stderr.on('data', chunk => {
+      diagnostic += chunk
+      if (diagnostic.includes('__REMOTE_SSH_PHASE__budget_lock')) resolve()
+    }))
+    queued.stdin.end(JSON.stringify({ action: 'start', command: 'touch late', job_id, workdir: dir, trace: true }))
+    await Promise.race([blocked, closed])
+    queued.stdout.destroy()
+  })
+  assert.equal(await closed, 1)
+  assert.match(diagnostic, /JOB_CANCELLED.*"committed": false/)
+  await assert.rejects(stat(join(dir, 'late')), { code: 'ENOENT' })
+}))
+
+test('cached frozen logs, new reservations and cache rebuilds all enforce the quota', linux, async () => fixture(async ({ dir, env, job_id, invoke }) => {
+  env.REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES = '8'
+  env.REMOTE_SSH_JOB_TOTAL_OUTPUT_LIMIT_BYTES = '16'
+  const start = { action: 'start', workdir: dir, command: 'printf 12345678', wait_ms: 1500 }
+  await invoke(start)
+  await invoke({ ...start, job_id: randomUUID() })
+  const cache = join(env.REMOTE_SSH_JOB_DIR, '.budget')
+  assert.equal(JSON.parse(await readFile(cache)).bytes, 8)
+  await assert.rejects(invoke({ ...start, job_id: randomUUID() }), /JOB_BUDGET_EXHAUSTED/)
+  await writeFile(cache, '{')
+  await assert.rejects(invoke({ ...start, job_id: randomUUID() }), /JOB_BUDGET_EXHAUSTED/)
+  await invoke({ action: 'output', cleanup: true, offset: 8, job_id })
+  assert.equal((await invoke({ ...start, job_id: randomUUID() })).exit_code, 0)
+}))
+
+test('cold scans count every batch and cleanup preserves the remaining budget cache', linux, async () => fixture(async ({ dir, env, job_id, invoke }) => {
+  const root = env.REMOTE_SSH_JOB_DIR
+  const history = Array.from({ length: 70 }, () => randomUUID())
+  await mkdir(root)
+  for (const id of history) {
+    const record = join(root, id)
+    await mkdir(record)
+    await writeFile(join(record, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
+    await writeFile(join(record, 'out'), 'abcd')
+    await writeFile(join(record, 'done'), '')
+    await writeFile(join(record, 'exit'), '0')
+  }
+  env.REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES = '4'
+  env.REMOTE_SSH_JOB_TOTAL_OUTPUT_LIMIT_BYTES = '284'
+  const start = { action: 'start', workdir: dir, command: 'printf 1234', wait_ms: 1500 }
+  await invoke(start)
+  const checkCache = async (bytes, pending) => {
+    const cache = JSON.parse(await readFile(join(root, '.budget')))
+    assert.equal(cache.generation, Number((await stat(root, { bigint: true })).mtimeNs))
+    assert.equal(cache.bytes, bytes)
+    assert.deepEqual(cache.pending, pending)
+  }
+  await checkCache(280, [job_id])
+  await assert.rejects(invoke({ ...start, job_id: randomUUID() }), /JOB_BUDGET_EXHAUSTED/)
+  await invoke({ action: 'output', cleanup: true, offset: 0, job_id: history[0] })
+  await checkCache(276, [job_id])
+  await invoke({ action: 'output', cleanup: true, offset: 4 })
+  await checkCache(276, [])
+  assert.equal((await invoke({ ...start, job_id: randomUUID() })).exit_code, 0)
+}))
+
 test('total output reservations reject concurrent over-budget starts and release on cleanup', linux, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-job-total-quota-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs'), REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES: '65536', REMOTE_SSH_JOB_TOTAL_OUTPUT_LIMIT_BYTES: '65536' }

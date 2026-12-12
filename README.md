@@ -200,7 +200,7 @@ MCP 客户端配置：
 
 `action` 为 `run`（默认）或 `start`：
 
-- `run` 等待任务结束，最长 `timeout_ms`（默认 50000，保持在常见 60 秒 MCP 请求上限内）；等待结束不会终止任务，返回 `running`，并可用 `ssh_job` 继续等待。任务结束时默认返回日志末尾 `limit` 字节（失败诊断通常在末尾）；`tail: false` 返回开头。若剩余未读内容不超过 `limit`，末尾页从连续读取位置开始，因此仍可直接 `cleanup`；内容更多时返回最后 `limit` 字节并附带 `read_offset`，表示中间有未读区间，需从该偏移继续分页。
+- `run` 的前台等待上限为 `timeout_ms`（默认 50000）。`ssh_bash`、`ssh_root` 和 `ssh_job` 每次调用共用 55 秒的请求预算，包含连接准备、认证、启动、等待和回传；即使指定更大的 `timeout_ms` 也可能提前返回 `running`。任务继续执行，使用 `ssh_job wait` 续查。任务结束时同一次 helper 请求默认返回日志末尾 `limit` 字节（失败诊断通常在末尾）；`tail: false` 返回开头。若剩余未读内容不超过 `limit`，末尾页从连续读取位置开始，因此仍可直接 `cleanup`；内容更多时返回最后 `limit` 字节并附带 `read_offset`，表示中间有未读区间，需从该偏移继续分页。
 - `start` 立即返回。
 - 两者都返回 `job_id`、`principal`、`root_mode`、`status`、`exit_code`、`output`、`next_offset`、`read_offset` 和 `has_more`。
 - `stdin` 是可选 UTF-8 文本，最大 4 MiB；命令不提供交互式 TTY。
@@ -240,7 +240,11 @@ OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他
 {"target":"gpu","principal":"user","action":"cleanup","job_id":"<uuid>","offset":32768}
 ```
 
-任务记录默认位于各 SSH 用户的 `~/.cache/remote-ssh/jobs/<uuid>/`，普通与 root 任务自然隔离。单任务日志默认上限 16 MiB，总预留 256 MiB，完成任务默认保留 30 天。
+任务记录默认位于各 SSH 用户的 `~/.cache/remote-ssh/jobs/<uuid>/`，普通与 root 任务自然隔离。单任务日志默认上限 16 MiB，总预留 256 MiB，完成任务默认保留 30 天。远端 helper 为准入核算设置 12 秒期限，创建任务记录和启动 worker 另有最多 10 秒，两段都受本次请求剩余时间限制。预算锁和单任务读取进度锁各最多等待 2 秒。等待单任务锁、同步读取进度及等待终止期间均释放全局预算锁。
+
+`.budget` 最多缓存 5 分钟的已完成日志大小合计。启动、正常清理和撤销启动失败的预留时增量更新缓存，每次启动仍会核算未完成任务的预留。缓存过期、保留策略变更或任务目录在协议外增删时，helper 分批重新核算，每批最多 64 条记录，最多用 16 个线程并行读取元数据。额度统计和过期记录删除由持锁线程串行完成。
+
+**超时恢复**：对有副作用的命令，调用前生成 UUID 并传入 `job_id`。收到 `JOB_LOCK_TIMEOUT`、`JOB_ADMISSION_TIMEOUT` 或 `REQUEST_DEADLINE` 时检查 `retry_safe`。SSH 超时后，`SSH_TIMEOUT` 的 `details.phase` 标记最后观察到的阶段；服务在 30 秒内绕开可疑复用连接，随后通过远端探测才恢复复用。客户端取消或丢失响应时，使用原 UUID、目标和身份查询 `ssh_job`。首次查询返回 `JOB_NOT_FOUND` 时仍需核实远端状态，避免以新 UUID 重复执行。
 
 ## 结构化结果与错误
 

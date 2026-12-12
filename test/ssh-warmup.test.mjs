@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
+import { chmod, mkdtemp, rm, writeFile, readFile, mkdir, lstat } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { once } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ensureControlMaster } from '../src/ssh.js'
@@ -19,6 +21,11 @@ const argv = process.argv.slice(2)
 if (process.env.FAKE_SSH_LOG) fs.appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify(argv) + '\\n')
 if (argv.includes('-G')) { console.log('controlpath ' + process.env.REMOTE_SSH_CONTROL_DIR + '/fake'); process.exit(0) }
 if (argv.includes('-O')) {
+  if (fs.existsSync(process.env.FAKE_SSH_LOG + '.stale')) {
+    fs.writeSync(2, 'Control socket connect(fake): Connection refused')
+    const checks = fs.readFileSync(process.env.FAKE_SSH_LOG, 'utf8').split('"-O"').length - 1
+    if (checks === 3) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+  }
   process.exit(255) // no master yet
 }
 setInterval(() => {
@@ -56,6 +63,28 @@ async function waitForCalls(log, predicate) {
   }
   throw new Error('fake ssh did not reach the expected call')
 }
+
+test('a timed-out stale socket confirmation preserves the socket and skips further checks', async t => {
+  const originalTimeout = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => originalTimeout(fn, ms === 10_000 ? 750 : ms, ...args))
+  await withFakeSsh(async log => {
+    await writeFile(`${log}.stale`, '')
+    const socket = join(process.env.REMOTE_SSH_CONTROL_DIR, 'fake')
+    await mkdir(process.env.REMOTE_SSH_CONTROL_DIR)
+    const server = createServer().listen(socket)
+    await once(server, 'listening')
+    try {
+      const target = { name: 'stale', ssh: 'stale', controlPersist: 60 }
+      assert.equal((await ensureControlMaster(target)).mode, 'bypass')
+      assert.ok((await lstat(socket)).isSocket())
+      assert.equal((await ensureControlMaster(target)).mode, 'bypass')
+      const calls = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse)
+      assert.deepEqual(calls.map(args => args.includes('-G') ? '-G' : args[args.indexOf('-O') + 1]), ['check', '-G', 'check', 'check'])
+    } finally {
+      server.close()
+    }
+  })
+})
 
 test('caller cancellation preserves the shared warm-up', async () => {
   await withFakeSsh(async (log) => {
