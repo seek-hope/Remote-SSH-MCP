@@ -11,7 +11,7 @@ import { clearAllSudoPasswords, sudoCacheSize, sudoCacheTtlMs } from '../src/sud
 
 const SECRET = 'p a$$\'"\\secret'
 
-async function fixture(run, { terminalPassword = SECRET, cacheMs = '1200000', terminalDelay = 0, noTicket = false, vanishingTicket = false } = {}) {
+async function fixture(run, { terminalPassword = SECRET, cacheMs = '7200000', terminalDelay = 0, noTicket = false, vanishingTicket = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'remote-ssh-sudo-password-'))
   const ssh = await installLocalSsh()
   const terminal = await installFakeTerminal({ password: terminalPassword, delayMs: terminalDelay })
@@ -43,6 +43,7 @@ case "$*" in
       exit 1
     fi
     if [ "$FAKE_SUDO_OK" = "1" ] || [ -f ${JSON.stringify(ticket)} ]; then
+      printf 'sudo notice without a trailing newline' >&2
       shift 3
       exec "$@"
     fi
@@ -86,8 +87,8 @@ exit 1
   }
 }
 
-test('one password authorizes ssh_root and subsequent calls for twenty minutes', () => fixture(async ({ call, ssh, terminal, ticket }) => {
-  assert.equal(sudoCacheTtlMs(), 20 * 60 * 1000)
+test('one password authorizes ssh_root and subsequent calls for two hours', () => fixture(async ({ call, ssh, terminal, ticket }) => {
+  assert.equal(sudoCacheTtlMs(), 2 * 60 * 60 * 1000)
   const first = await call('ssh_root', { target: 'dev', command: 'printf first' })
   assert.notEqual(first.isError, true, first.content?.[0]?.text)
   // Prove the cached password, not the remote ticket, authorizes the next call.
@@ -99,6 +100,37 @@ test('one password authorizes ssh_root and subsequent calls for twenty minutes',
   const transport = JSON.stringify(await ssh.readLog())
   assert.equal(transport.includes(SECRET), false)
   assert.equal(JSON.stringify([first, second]).includes(SECRET), false)
+}))
+
+test('sudo tickets, cached passwords and root job calls renew the idle timeout', t => fixture(async ({ call, terminal, ticket }) => {
+  const minute = 60_000
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const root = async () => {
+    const result = await call('ssh_root', { target: 'dev', command: 'true' })
+    assert.equal(result.structuredContent.exit_code, 0)
+    return result.structuredContent.job_id
+  }
+  const job_id = await root()
+  now += 110 * minute
+  await root()
+  now += 110 * minute
+  await rm(ticket)
+  await root()
+  now += 110 * minute
+  await rm(ticket)
+  const job = await call('ssh_job', { target: 'dev', principal: 'root', action: 'output', job_id })
+  assert.equal(job.structuredContent.exit_code, 0)
+  now += 110 * minute
+  await rm(ticket)
+  await root()
+  assert.equal((await terminal.readLog()).length, 1)
+  now += 110 * minute
+  await call('ssh_bash', { target: 'dev', command: 'true' })
+  now += 10 * minute
+  await rm(ticket)
+  await root()
+  assert.equal((await terminal.readLog()).length, 2)
 }))
 
 test('expiry and a lost ticket require a fresh prompt', () => fixture(async ({ call, terminal, ticket }) => {

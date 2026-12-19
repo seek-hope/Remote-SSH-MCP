@@ -3,8 +3,7 @@
  *
  * The sudo password is typed by the user in a local terminal and delivered to
  * this process over a private Unix socket (src/sudo-password.js). It is then kept only
- * in RAM, for at most REMOTE_SSH_SUDO_CACHE_MS milliseconds from the moment it
- * was entered. It is never written to a file, never logged, never serialized
+ * in RAM until REMOTE_SSH_SUDO_CACHE_MS milliseconds of sudo inactivity. It is never written to a file, never logged, never serialized
  * into a tool result, and never placed in process argv; every cached copy is
  * overwritten with zeros when it is replaced, cleared, or expired.
  *
@@ -20,12 +19,12 @@
  * for every sudo call that does not have a remote sudo ticket).
  */
 
-const DEFAULT_TTL_MS = 20 * 60 * 1000
+const DEFAULT_TTL_MS = 2 * 60 * 60 * 1000
 /** Bound the number of destination/identity slots holding a secret at once. */
 const MAX_ENTRIES = 32
 
 /**
- * slot -> { password, expiresAt, timer?, id, destination, identity? }
+ * slot -> { password, expiresAt, ttlMs, timer?, id, destination, identity? }
  * A slot is (destination key, resolved identity); see credentialSlot().
  */
 const entries = new Map()
@@ -59,7 +58,7 @@ function dropEntry(key) {
 }
 
 /**
- * Cache lifetime in milliseconds. Default 20 minutes; 0 disables the cache.
+ * Idle timeout in milliseconds. Default 2 hours; 0 disables the cache.
  * @returns {number}
  */
 export function sudoCacheTtlMs() {
@@ -169,7 +168,7 @@ export function setCachedSudoPassword(key, password, ttlMs = sudoCacheTtlMs(), n
     dropEntry(oldestSlot)
   }
   const expiresAt = now + ttlMs
-  const entry = { password: Buffer.from(password), expiresAt, id: nextEntryId++, destination: key, identity }
+  const entry = { password: Buffer.from(password), expiresAt, ttlMs, id: nextEntryId++, destination: key, identity }
   if (ttlMs <= MAX_TIMER_MS) {
     // Wipe at the deadline even if no sudo call ever looks at the entry again.
     // The timer must not keep the process alive; a later access still checks
@@ -182,6 +181,20 @@ export function setCachedSudoPassword(key, password, ttlMs = sudoCacheTtlMs(), n
   }
   entries.set(slot, entry)
   return true
+}
+
+/** Bind renewal to the current credential without copying its password. */
+export function sudoCacheRenewal(key, identity) {
+  const slot = credentialSlot(key, identity)
+  const entry = entries.get(slot)
+  if (!entry) return
+  return () => {
+    if (entries.get(slot) !== entry) return
+    const now = Date.now()
+    if (entry.expiresAt <= now) return dropEntry(slot)
+    entry.expiresAt = now + entry.ttlMs
+    entry.timer?.refresh()
+  }
 }
 
 /** Drop every credential slot of a destination and invalidate open prompts. */

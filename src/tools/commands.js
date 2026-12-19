@@ -6,7 +6,7 @@ import { checkArgs, defTextTool, helperFailure, helperStderr, parseRemoteJson, r
 import { remoteFailure } from '../registry.js'
 import { ToolError, helperFailureError } from '../errors.js'
 import { obtainPassword } from '../sudo-password.js'
-import { dropCachedSudoPassword, sudoCacheKey, sudoCacheTtlMs } from '../sudocache.js'
+import { dropCachedSudoPassword, sudoCacheKey, sudoCacheRenewal, sudoCacheTtlMs } from '../sudocache.js'
 
 const JOB_SCRIPT = readFileSync(new URL('../jobs.py', import.meta.url), 'utf8')
 const UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
@@ -45,8 +45,10 @@ const SUDO_TICKET_EXIT = 96
 
 export async function remoteJob(target, request, signal, timeoutMs = 120_000, password) {
   const interpreter = `python3 -I -X utf8 -c ${shq(JOB_SCRIPT)}`
+  let renewSudo
   let command = interpreter
   if (target.principal === 'root' && target.backend === 'openssh' && target.root_mode === 'sudo') {
+    renewSudo = sudoCacheRenewal(sudoCacheKey(target), sudoIdentity(target))
     command = password === undefined
       ? [
           // -H is a command option; sudo rejects it together with -v/-k.
@@ -79,8 +81,13 @@ export async function remoteJob(target, request, signal, timeoutMs = 120_000, pa
     const lines = (partial + chunk.toString('utf8')).split('\n')
     partial = lines.pop().slice(-80)
     for (const line of lines) {
-      const match = /^__REMOTE_SSH_PHASE__([a-z_]{1,32})$/.exec(line)
+      const match = /^__REMOTE_SSH_PHASE__([a-z_]{1,32})\r?$/.exec(line)
       if (match) phase = match[1]
+      // The helper starts after sudo accepts either a ticket or a password.
+      if (match?.[1] === 'request' && renewSudo) {
+        renewSudo()
+        renewSudo = undefined
+      }
     }
   })
   try {
@@ -195,6 +202,10 @@ function sudoFailure(error, target) {
   return undefined
 }
 
+function sudoIdentity(target) {
+  return `${target.resolved_host ?? target.ssh}\0${target.remote_user ?? ''}\0${target.resolved_port ?? target.port ?? 22}`
+}
+
 async function remoteJobWithSudo(target, request, signal, deadline) {
   const remaining = () => {
     const ms = Math.floor(deadline - performance.now())
@@ -206,7 +217,7 @@ async function remoteJobWithSudo(target, request, signal, deadline) {
   } catch (error) {
     const failure = sudoFailure(error, target)
     if (failure?.code !== 'SUDO_AUTH_REQUIRED' || !failure.retrySafe) throw error
-    const identity = `${target.resolved_host ?? target.ssh}\0${target.remote_user ?? ''}\0${target.resolved_port ?? target.port ?? 22}`
+    const identity = sudoIdentity(target)
     const prompt = () => obtainPassword(target, {
       ttlMs: sudoCacheTtlMs(),
       promptTimeoutMs: remaining() - 4000,
@@ -280,7 +291,7 @@ export function makeSshCommandTool(target, principal = 'user') {
   return defTextTool({
     name,
     description: principal === 'root'
-      ? 'Use only when root privileges are required. Tailscale targets use the root Tailscale SSH identity; OpenSSH targets use a direct root account, an existing sudo -n ticket, or a password entered once in a local terminal and cached in memory for 20 minutes. Every invocation returns a persistent job; use ssh_job with principal="root".'
+      ? 'Use only when root privileges are required. Tailscale targets use the root Tailscale SSH identity; OpenSSH targets use a direct root account, an existing sudo -n ticket, or a password entered once in a local terminal and cached in memory for 2 hours by default after each successful sudo authentication. Every invocation returns a persistent job; use ssh_job with principal="root".'
       : 'Use for shell commands, builds, tests, and programs on a remote SSH target. Use ssh_glob/ssh_grep for file discovery. action run waits for completion or timeout; start detaches. Every invocation returns a persistent job for ssh_job.',
     parameters: {
       type: 'object', additionalProperties: false,

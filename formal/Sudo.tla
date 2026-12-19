@@ -4,7 +4,7 @@
 \*
 \* Accepted channels for the password: the local terminal variable, the private
 \* local Unix socket that delivers it to the MCP process, the MCP process
-\* memory cache (bounded by TTL clock ticks from entry), the ssh stdin pipe,
+\* memory cache (bounded by TTL clock ticks of inactivity), the ssh stdin pipe,
 \* and the remote sudo stdin. The cache is an explicit, bounded trade-off: it
 \* may hold the secret, but only until its deadline, and the password must
 \* never reach a tool result, any file, any log line, or any process argv.
@@ -27,7 +27,7 @@ VARIABLES
   term,      \* local terminal shell variable
   sock,      \* private local Unix socket, delivery in flight
   cache,     \* MCP process memory (the sudo password cache)
-  cachedAt,  \* clock tick at which the cache was filled
+  cachedAt,  \* clock tick of the last fill or renewal
   clock,     \* monotonic model time
   sshIn,     \* bytes on the ssh stdin pipe
   remoteIn,  \* bytes read by the remote sudo
@@ -58,7 +58,13 @@ Cache ==
   /\ cache' = sock /\ cachedAt' = clock /\ sock' = NONE
   /\ UNCHANGED <<term, clock, sshIn, remoteIn, result, disk, log, argv>>
 
-\* Time passes; a cache entry past its absolute deadline is wiped. This models
+\* Successful sudo authentication, including use of an existing ticket.
+Renew ==
+  /\ cache = SECRET /\ clock - cachedAt < TTL
+  /\ cachedAt' = clock
+  /\ UNCHANGED <<term, sock, cache, clock, sshIn, remoteIn, result, disk, log, argv>>
+
+\* Time passes; a cache entry past its idle deadline is wiped. This models
 \* the per-entry expiry timer in src/sudocache.js (lazy checks use the same
 \* deadline, so the bound does not depend on a later call). The clock is
 \* bounded so the model remains finite; two ticks past the deadline are enough
@@ -130,7 +136,7 @@ LeakToArgv ==
   /\ argv' = SECRET
   /\ UNCHANGED <<term, sock, cache, cachedAt, clock, sshIn, remoteIn, result, disk, log>>
 
-Next == TypeSecret \/ SendToMcp \/ Cache \/ Tick \/ CacheToSsh \/ Consume \/ Erase
+Next == TypeSecret \/ SendToMcp \/ Cache \/ Renew \/ Tick \/ CacheToSsh \/ Consume \/ Erase
         \/ CommandOutput \/ Persist \/ LogLine \/ Argv
         \/ LeakToResult \/ LeakToDisk \/ LeakToLog \/ LeakToArgv
 
@@ -149,7 +155,7 @@ ObservableSecrecy ==
   /\ log # SECRET
   /\ argv # SECRET
 
-\* A cached copy is wiped by the time its absolute deadline passes.
+\* A cached copy is wiped by the time its idle deadline passes.
 CacheBounded ==
   cache = SECRET => clock - cachedAt < TTL
 

@@ -112,7 +112,9 @@ TRACE = False
 
 def phase(name):
     if TRACE:
-        print('__REMOTE_SSH_PHASE__' + name, file=sys.stderr, flush=True)
+        # A sudo notice may leave stderr in the middle of a line.
+        prefix = '\n' if name == 'request' else ''
+        print(prefix + '__REMOTE_SSH_PHASE__' + name, file=sys.stderr, flush=True)
 
 
 def check_start():

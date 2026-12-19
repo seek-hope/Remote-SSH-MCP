@@ -2,7 +2,7 @@
 
 remote-ssh MCP 是一个面向 coding agent 的远程 Linux 工作区服务。v3.2 支持 **Tailscale SSH** 与 **OpenSSH** 两种目标后端，通过本机 OpenSSH 执行远端命令，并提供结构化文件、搜索、持久任务和特权执行工具。
 
-普通命令通过 ControlMaster 复用连接。`ssh_root` 在 Tailscale 目标上使用独立的 `root@node` 身份，在 OpenSSH 目标上使用直接 root 账户，或在使用 `sudo -n` 票据成功时直接执行；需要密码时由本机终端输入一次。SSH 密码和私钥口令仍由 OpenSSH/Tailscale 处理；OpenSSH sudo 密码由本机终端安全采集，并仅在本进程内存中缓存 20 分钟。
+普通命令通过 ControlMaster 复用连接。`ssh_root` 在 Tailscale 目标上使用独立的 `root@node` 身份，在 OpenSSH 目标上使用直接 root 账户，或在使用 `sudo -n` 票据成功时直接执行；需要密码时由本机终端输入一次。SSH 密码和私钥口令仍由 OpenSSH/Tailscale 处理；OpenSSH sudo 密码由本机终端安全采集，仅在本进程内存中缓存，默认空闲 2 小时后失效。
 
 ## 特性
 
@@ -10,7 +10,7 @@ remote-ssh MCP 是一个面向 coding agent 的远程 Linux 工作区服务。v3
 - **agent-first 接口**：所有远程操作显式传入 `target`，统一 `snake_case` 参数、结构化结果、输出 schema 和机器可读恢复信息。
 - **双连接后端**：Tailscale 提供 MagicDNS、ACL 和 check mode；OpenSSH 保留现有别名、端口、密钥和代理配置。
 - **明确的特权路径**：Tailscale root 身份、直接 root SSH 账户或 sudo worker。
-- **安全密码通道**：本机终端 `read -s`、私有 Unix socket、20 分钟内存缓存；密码不进入工具参数、日志或磁盘。
+- **安全密码通道**：本机终端 `read -s`、私有 Unix socket、2 小时滑动内存缓存；密码不进入工具参数、日志或磁盘。
 - **可靠文本操作**：上传大小与 SHA-256 校验、原子替换、并发编辑检测和准确分页。
 - **持久任务**：普通与 root 命令使用同一任务协议，支持输出分页、等待、终止和清理。
 - **随包 skill**：`skills/remote-ssh/SKILL.md` 为 coding agent 提供工具选择和恢复流程。
@@ -216,7 +216,7 @@ Tailscale root 连接不复用 ControlMaster，额外认证返回 `AUTH_REQUIRED
 
 OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他账户在同一个远端 shell 中先尝试现有 sudo 票据，认证不足时用缓存的密码执行 `sudo -S -p '' -v`，成功后通过 `sudo -n -H -- python3 ...` 启动 root 任务 helper 和 worker。这样工作目录、进程组终止和初始化清理都由同一特权身份处理。
 
-首次认证会在运行 MCP 的本机打开终端，用不回显的 `read -s` 读取一次密码，经 `0700` 私有 Unix socket 交给 MCP 进程。密码仅保留在内存和 SSH/sudo stdin 中，验证通过后默认缓存 20 分钟；在此期间同一目标的后续 `ssh_root` 调用无需再次输入。认证失败不会创建任务，错误密码会立即失效。远端密码在缓存有效期内被修改时，该次调用会在缓存凭据被拒绝后自动丢弃并重新提示一次，不需要用户手动重试；票据在预检与执行之间失效（并发 `sudo -k`、极短 `timestamp_timeout`）按认证请求处理并自动重试一次，命令尚未启动，因此不会误报为传输失败。无图形环境时需设置 `REMOTE_SSH_TERMINAL` 为可打开的终端命令，例如 `x-terminal-emulator -- bash -lc`。
+首次认证会在运行 MCP 的本机打开终端，用不回显的 `read -s` 读取一次密码，经 `0700` 私有 Unix socket 交给 MCP 进程。密码仅保留在内存和 SSH/sudo stdin 中，验证通过后默认缓存 2 小时。每次 `ssh_root` 或 `ssh_job`（`principal: "root"`）通过 sudo 启动 helper，都会将对应缓存的有效期重置为 2 小时，包括使用已有 sudo 票据的情况。普通 SSH 操作和认证失败不会续期。认证失败不会创建任务，错误密码会立即失效。远端密码在缓存有效期内被修改时，该次调用会在缓存凭据被拒绝后自动丢弃并重新提示一次，不需要用户手动重试；票据在预检与执行之间失效（并发 `sudo -k`、极短 `timestamp_timeout`）按认证请求处理并自动重试一次，命令尚未启动，因此不会误报为传输失败。无图形环境时需设置 `REMOTE_SSH_TERMINAL` 为可打开的终端命令，例如 `x-terminal-emulator -- bash -lc`。
 
 ### 任务管理
 
@@ -293,7 +293,7 @@ OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他
 - `workdir` 只决定相对路径的默认位置，SSH 用户和 root 身份的操作权限不受该目录限制。
 - Tailscale SSH 权限属于本机 Tailscale 身份。能够使用该身份的本地用户或进程也可能获得相同远端权限，因此应使用专用开发设备、非 root 账户和最小权限策略。
 - root 能力会扩大 coding agent 的影响范围。`allow_root` 默认为 `true`；不需要 root 的目标应显式设为 `false`，并对 root 使用 Tailscale check mode。sudo 规则实际允许执行的是 `python3` helper，无法表达"只允许某些命令"；需要逐命令授权时应在远端用包装脚本实现。
-- sudo 密码缓存默认 20 分钟，按解析后的主机、用户和端口隔离；替换、清除、错误认证和过期都会覆盖清零。MCP 退出时清除全部缓存。密码在写入缓存前先用 `sudo -k -S -p '' -v` 验证一次：输错只产生一次失败认证，不会让每个并发调用各重试一次而触发 `pam_faillock`。验证后若主机无法保留 sudo 票据（例如 `timestamp_timeout=0`），返回 `SUDO_TICKET_UNAVAILABLE`，不创建任务。启动 helper 时使用 `sudo -n -H`，任务目录归属 root；sudo 不接受 `-H` 与 `-v` 组合，因此票据检查不带 `-H`。
+- sudo 密码缓存默认空闲 2 小时后过期，按解析后的主机、用户和端口隔离；替换、清除、错误认证和过期都会覆盖清零。MCP 退出时清除全部缓存。密码在写入缓存前先用 `sudo -k -S -p '' -v` 验证一次：输错只产生一次失败认证，不会让每个并发调用各重试一次而触发 `pam_faillock`。验证后若主机无法保留 sudo 票据（例如 `timestamp_timeout=0`），返回 `SUDO_TICKET_UNAVAILABLE`，不创建任务。启动 helper 时使用 `sudo -n -H`，任务目录归属 root；sudo 不接受 `-H` 与 `-v` 组合，因此票据检查不带 `-H`。
 - ACL 与 Tailscale 配置的变更属于管理操作，由用户在本机或 tailnet 管理控制台完成，MCP 不自动修改它们。
 
 ## 环境变量
@@ -309,7 +309,7 @@ OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他
 | `REMOTE_SSH_LOCK_TIMEOUT_MS` | 连接预热锁等待，默认 `150000` |
 | `REMOTE_SSH_LOCK_GRACE_MS` | 锁恢复宽限，默认 `5000` |
 | `REMOTE_SSH_LOCK_RETRY_MS` | 锁重试间隔，默认 `50` |
-| `REMOTE_SSH_SUDO_CACHE_MS` | sudo 密码内存缓存，默认 `1200000`（20 分钟）；`0` 禁用缓存 |
+| `REMOTE_SSH_SUDO_CACHE_MS` | sudo 密码缓存的空闲超时，默认 `7200000`（2 小时）；`0` 禁用缓存 |
 | `REMOTE_SSH_TERMINAL` | 可选终端启动命令，用于 sudo 密码输入；默认自动检测本机终端 |
 | `REMOTE_SSH_JOB_DIR` | 远端任务目录，默认 `~/.cache/remote-ssh/jobs` |
 | `REMOTE_SSH_JOB_OUTPUT_LIMIT_BYTES` | 单任务日志上限，默认 `16777216` |
@@ -329,7 +329,7 @@ npm audit --omit=dev
 
 当前兼容性矩阵使用 Node.js 22.23.5、24.23.0、26.14.0 与 MCP SDK 2.5.0 运行完整测试。
 
-测试覆盖九工具注册、结构化输出、目标解析、Tailscale 故障与节点名歧义、root 身份与 root 登录门禁、sudo 密码通道（验证后才缓存、无票据诊断）与 20 分钟缓存、搜索边界与依赖目录剪枝、真实文件操作、任务生命周期（含脱离会话的后代）、前台等待语义、取消、并发与真实回环 OpenSSH。Tailscale 测试使用可控的 `tailscale status --json` 和 SSH fixture；实际 tailnet 的 ACL、check mode、MagicDNS 与断链恢复仍应在部署前做双节点验证。
+测试覆盖九工具注册、结构化输出、目标解析、Tailscale 故障与节点名歧义、root 身份与 root 登录门禁、sudo 密码通道（验证后才缓存、无票据诊断）与滑动续期、搜索边界与依赖目录剪枝、真实文件操作、任务生命周期（含脱离会话的后代）、前台等待语义、取消、并发与真实回环 OpenSSH。Tailscale 测试使用可控的 `tailscale status --json` 和 SSH fixture；实际 tailnet 的 ACL、check mode、MagicDNS 与断链恢复仍应在部署前做双节点验证。
 
 `npm run bench` 使用本地 fake SSH，报告元数据、结果大小、SSH 进程数和辅助脚本上传量，不代表真实网络延迟。
 

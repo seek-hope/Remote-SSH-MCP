@@ -1,6 +1,6 @@
 # 形式化验证（TLA+ / TLC）
 
-本目录用 TLA+ 对并发与安全关键协议建模，并用 TLC 穷举所有可达状态进行检查。核心并发协议（文件锁与任务生命周期）均已覆盖；无交互连接预热与取消隔离由 `test/ssh-warmup.test.mjs` 覆盖。v3.2 增加本机终端与私有 socket 的 sudo 密码通道，并对密码信息流和 20 分钟缓存建立形式化模型。
+本目录用 TLA+ 对并发与安全关键协议建模，并用 TLC 穷举所有可达状态进行检查。核心并发协议（文件锁与任务生命周期）均已覆盖；无交互连接预热与取消隔离由 `test/ssh-warmup.test.mjs` 覆盖。v3.2 增加本机终端与私有 socket 的 sudo 密码通道，并对密码信息流和 2 小时滑动缓存建立形式化模型。
 
 ## 运行
 
@@ -66,9 +66,9 @@ npm run verify
 
 ## sudo 密码信息流
 
-`Sudo.tla` 对 `src/sudo-password.js` 与 `src/sudocache.js` 的信息流契约建模。密码的允许通道：本地终端变量、交付给 MCP 的本机私有 Unix socket、MCP 进程内存缓存（自输入起至多 `TTL` 个时钟拍）、SSH stdin 管道、远端 sudo stdin。
+`Sudo.tla` 对 `src/sudo-password.js` 与 `src/sudocache.js` 的信息流契约建模。密码的允许通道：本地终端变量、交付给 MCP 的本机私有 Unix socket、MCP 进程内存缓存（从写入或最近一次 `Renew` 起至多 `TTL` 个时钟拍）、SSH stdin 管道、远端 sudo stdin。
 
-内存缓存是一项显式的、有界的取舍：MCP 进程可以持有密码副本，但 `CacheBounded` 要求它在绝对截止时间到达后不再可读；实现侧由每条目的到期定时器与读取时的截止检查共同清零，逻辑上以截止时间为准（清零动作可能晚于截止时间几毫秒）；TTL 超过约 24.8 天时没有定时器，只有读取时的惰性清零。`LeakTo*`（由 `SudoLeak.cfg` 打开）建模一个把密码复制到工具结果、磁盘、日志或 argv 的错误设计，TLC 会反证 `ObservableSecrecy`。模型覆盖 `TTL >= 1`；`REMOTE_SSH_SUDO_CACHE_MS=0` 的关闭模式不缓存，未在模型中表示。
+内存缓存是一项显式的、有界的取舍：MCP 进程可以持有密码副本，但 `CacheBounded` 要求它在空闲期限到达后不再可读。`Renew` 表示 sudo 认证成功（含使用远端票据），只刷新仍有效的条目；实现侧由每条目的到期定时器与读取时的截止检查共同清零，逻辑上以截止时间为准（清零动作可能晚于截止时间几毫秒）；TTL 超过约 24.8 天时没有定时器，只有读取时的惰性清零。`LeakTo*`（由 `SudoLeak.cfg` 打开）建模一个把密码复制到工具结果、磁盘、日志或 argv 的错误设计，TLC 会反证 `ObservableSecrecy`。模型覆盖 `TTL >= 1`；`REMOTE_SSH_SUDO_CACHE_MS=0` 的关闭模式不缓存，未在模型中表示。
 
 验证的性质：
 

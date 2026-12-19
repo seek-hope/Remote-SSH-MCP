@@ -9,17 +9,18 @@ import {
   setCachedSudoPassword,
   sudoCacheGeneration,
   sudoCacheKey,
+  sudoCacheRenewal,
   sudoCacheSize,
   sudoCacheTtlMs,
 } from '../src/sudocache.js'
 
 const key = sudoCacheKey({ ssh: 'host', port: 2222 })
 
-test('the default lifetime is 20 minutes and the env override is honored', () => {
+test('the default idle timeout is two hours and the env override is honored', () => {
   const previous = process.env.REMOTE_SSH_SUDO_CACHE_MS
   try {
     delete process.env.REMOTE_SSH_SUDO_CACHE_MS
-    assert.equal(sudoCacheTtlMs(), 20 * 60 * 1000)
+    assert.equal(sudoCacheTtlMs(), 2 * 60 * 60 * 1000)
     process.env.REMOTE_SSH_SUDO_CACHE_MS = '0'
     assert.equal(sudoCacheTtlMs(), 0)
     process.env.REMOTE_SSH_SUDO_CACHE_MS = '60000'
@@ -34,7 +35,7 @@ test('the default lifetime is 20 minutes and the env override is honored', () =>
   }
 })
 
-test('cached passwords are copies, expire on their absolute deadline, and never cross destinations', () => {
+test('cached passwords are copies, expire without sudo activity, and never cross destinations', () => {
   clearAllSudoPasswords()
   const secret = Buffer.from('hunter2')
   assert.equal(setCachedSudoPassword(key, secret, 1000, 1000), true)
@@ -47,9 +48,49 @@ test('cached passwords are copies, expire on their absolute deadline, and never 
   assert.equal(getCachedSudoPassword(key, 1500)?.toString(), 'hunter2')
 
   assert.equal(getCachedSudoPassword(sudoCacheKey({ ssh: 'other' }), 1500), undefined)
-  assert.equal(getCachedSudoPassword(key, 2000), undefined, 'the TTL is absolute, not sliding')
+  assert.equal(getCachedSudoPassword(key, 2000), undefined, 'reading a password alone does not renew it')
   assert.equal(sudoCacheSize(), 0)
   clearAllSudoPasswords()
+})
+
+test('renewal respects identity, replacement and idle expiry', t => {
+  clearAllSudoPasswords()
+  t.after(clearAllSudoPasswords)
+  let now = 1000
+  t.mock.method(Date, 'now', () => now)
+  const store = identity => setCachedSudoPassword(key, Buffer.from('x'), 1000, now, undefined, identity)
+  store('a')
+  store('b')
+  const renew = sudoCacheRenewal(key, 'a')
+  now = 1900
+  renew()
+  now = 2000
+  assert.equal(getCachedSudoPasswordEntry(key, { identity: 'b' }), undefined)
+  assert.ok(getCachedSudoPasswordEntry(key, { identity: 'a' }))
+  store('a')
+  const replacement = sudoCacheRenewal(key, 'a')
+  now = 2900
+  renew()
+  now = 3000
+  replacement()
+  assert.equal(sudoCacheSize(), 0)
+})
+
+test('renewal rearms the expiry timer', t => {
+  clearAllSudoPasswords()
+  t.after(clearAllSudoPasswords)
+  let now = 1000
+  t.mock.method(Date, 'now', () => now)
+  const timer = { unref() {}, refresh: t.mock.fn() }
+  t.mock.method(globalThis, 'setTimeout', () => timer)
+  setCachedSudoPassword(key, Buffer.from('x'), 400)
+  now += 250
+  sudoCacheRenewal(key)()
+  assert.equal(timer.refresh.mock.callCount(), 1)
+  now += 200
+  assert.ok(getCachedSudoPassword(key))
+  now += 200
+  assert.equal(getCachedSudoPassword(key), undefined)
 })
 
 test('the expiry timer wipes an entry even when nothing reads it again', async () => {
