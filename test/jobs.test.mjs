@@ -207,6 +207,26 @@ test('TERM/KILL escalation survives losing the bash kill request process', linux
   }
 }))
 
+test('terminal logs consume incomplete UTF-8 at EOF so cleanup can finish', linux, async () => fixture(async ({ env, invoke }) => {
+  for (const status of ['lost', 'completed']) {
+    const job_id = randomUUID()
+    const job = join(env.REMOTE_SSH_JOB_DIR, job_id)
+    await mkdir(job, { recursive: true })
+    await writeFile(join(job, 'state.json'), JSON.stringify({ pid: 999999, stamp: '0', version: 4 }))
+    await writeFile(join(job, 'out'), Buffer.from([97, 98, 99, 0xe4]))
+    if (status === 'completed') {
+      await writeFile(join(job, 'done'), '')
+      await writeFile(join(job, 'exit'), '0')
+    }
+    const page = await invoke({ action: 'output', job_id, limit: 4 })
+    assert.equal(page.status, status)
+    assert.equal(page.output, 'abc\uFFFD')
+    assert.equal(page.has_more, false)
+    assert.equal(page.read_offset, 4)
+    assert.equal((await invoke({ action: 'output', job_id, offset: 4, cleanup: true })).cleaned_up, true)
+  }
+}))
+
 test('job output keeps a UTF-8 character split at a page boundary', linux, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-job-utf8-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
@@ -418,7 +438,7 @@ test('an uppercase UUID addresses the same job', linux, async () => fixture(asyn
   assert.match(out.output, /ok/)
 }))
 
-test('bash output keeps a partial trailing character pending for a lost job', linux, async () => {
+test('a lost job with only a partial UTF-8 character reaches EOF and can be cleaned up', linux, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'remote-job-partial-'))
   const env = { ...process.env, REMOTE_SSH_JOB_DIR: join(dir, 'jobs') }
   const job_id = randomUUID()
@@ -435,9 +455,12 @@ test('bash output keeps a partial trailing character pending for a lost job', li
     await writeFile(join(job, 'exit'), '0')
     const out = await call({ action: 'output', job_id, limit: 4 })
     assert.equal(out.status, 'lost')
-    assert.equal(out.output, '')
-    assert.equal(out.next_offset, 0, 'the incomplete character is not split')
-    assert.equal(out.has_more, true)
+    assert.equal(out.output, '\uFFFD')
+    assert.equal(out.next_offset, 3)
+    assert.equal(out.read_offset, 3)
+    assert.equal(out.has_more, false)
+    const cleanup = await call({ action: 'output', job_id, offset: out.read_offset, cleanup: true })
+    assert.equal(cleanup.cleaned_up, true)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

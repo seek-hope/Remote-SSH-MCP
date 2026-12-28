@@ -36,11 +36,8 @@ export async function resolveTarget(storeFile, name, principal = 'user') {
   return principalTarget(target, principal)
 }
 
-export async function verifyOpenSshEndpoint(target, { signal } = {}) {
-  if (signal?.aborted) throw new ToolError('ABORTED', 'aborted', { retrySafe: true })
-  const identity = await resolveSshIdentity(target, { signal })
+function verifyOpenSshIdentity(target, identity) {
   if (!identity) {
-    if (signal?.aborted) throw new ToolError('ABORTED', 'aborted', { retrySafe: true })
     throw new ToolError('SSH_CONFIG_INVALID', `OpenSSH could not resolve target "${target.name}" from ${target.ssh}. Check the alias, user, port, identity, and proxy configuration.`, { retrySafe: true })
   }
   const [host, user, port] = identity.split('\0')
@@ -51,6 +48,13 @@ export async function verifyOpenSshEndpoint(target, { signal } = {}) {
     throw new ToolError('ROOT_DISABLED', `Target "${target.name}" resolves to a root login (${target.ssh}) but allow_root is false. Set allow_root: true (the default) to permit root operations on it, or point the target at a non-root account.`, { retrySafe: true })
   }
   return { ...target, resolved_host: host, remote_user: user, resolved_port: Number(port), root_mode: user === 'root' ? 'direct' : 'sudo' }
+}
+
+export async function verifyOpenSshEndpoint(target, { signal } = {}) {
+  if (signal?.aborted) throw new ToolError('ABORTED', 'aborted', { retrySafe: true })
+  const identity = await resolveSshIdentity(target, { signal })
+  if (!identity && signal?.aborted) throw new ToolError('ABORTED', 'aborted', { retrySafe: true })
+  return verifyOpenSshIdentity(target, identity)
 }
 
 export function verifyTargetEndpoint(target, options) {
@@ -107,10 +111,26 @@ export async function inspectTargets(storeFile, name, signal) {
   const statusResult = targets.some(target => target.backend === 'tailscale')
     ? tailscaleStatus({ signal }).then(status => ({ status }), error => ({ error }))
     : Promise.resolve({})
+  // Deduplicate per request only: sharing raw ssh -G output (not per-target
+  // verdicts) keeps allow_root and error messages specific to each target.
+  const keyOf = target => JSON.stringify([target.ssh, target.port ?? null])
+  const identities = new Map()
+  const controls = new Map()
+  const identityFor = (target) => {
+    const key = keyOf(target)
+    if (!identities.has(key)) identities.set(key, resolveSshIdentity(target, { signal }))
+    return identities.get(key)
+  }
+  const controlFor = (endpoint) => {
+    const key = keyOf(endpoint)
+    if (!controls.has(key)) controls.set(key, sshControl(endpoint, 'check', 10_000, { fresh: true, signal }))
+    return controls.get(key)
+  }
   const results = new Array(targets.length)
   let next = 0
   const worker = async () => {
     for (;;) {
+      if (signal?.aborted) throw new ToolError('ABORTED', 'aborted', { retrySafe: true })
       const index = next++
       if (index >= targets.length) return
       const target = targets[index]
@@ -120,7 +140,9 @@ export async function inspectTargets(storeFile, name, signal) {
       let resolved
       if (target.backend === 'openssh') {
         try {
-          endpoint = await verifyOpenSshEndpoint(target, { signal })
+          const identity = await identityFor(target)
+          if (signal?.aborted) throw new ToolError('ABORTED', 'aborted', { retrySafe: true })
+          endpoint = verifyOpenSshIdentity(target, identity)
           resolved = {
             host: endpoint.resolved_host, user: endpoint.remote_user,
             port: endpoint.resolved_port, root_mode: endpoint.root_mode,
@@ -143,9 +165,11 @@ export async function inspectTargets(storeFile, name, signal) {
           tailscale = { available: false, required: true, error: error.message, code: error.code ?? 'TAILSCALE_UNAVAILABLE' }
         }
       }
-      const control = endpoint
-        ? await sshControl(endpoint, 'check', 10_000, { fresh: true, signal })
-        : { code: null, stdout: '', stderr: 'ControlMaster was not checked because endpoint verification failed' }
+      const control = !endpoint
+        ? { code: null, stdout: '', stderr: 'ControlMaster was not checked because endpoint verification failed' }
+        : target.backend === 'openssh'
+          ? await controlFor(endpoint)
+          : await sshControl(endpoint, 'check', 10_000, { fresh: true, signal })
       if (control.aborted || signal?.aborted) throw new ToolError('ABORTED', 'aborted', { retrySafe: true })
       results[index] = {
         ...publicTarget(target),

@@ -565,7 +565,8 @@ def job_snapshot(job, request, status_override=None):
             output.seek(offset)
             raw = output.read(limit)
             decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
-            text = decoder.decode(raw, final=len(raw) < limit and status not in ('running', 'lost'))
+            # Only a live worker can complete a truncated final character.
+            text = decoder.decode(raw, final=not running and offset + len(raw) >= log_bytes)
             buffered, _ = decoder.getstate()
             next_offset = offset + len(raw) - len(buffered)
             output.seek(next_offset)

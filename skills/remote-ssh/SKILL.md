@@ -15,11 +15,11 @@ Use `remote-ssh` tools for every operation on a remote workspace. Use local file
 4. Use `ssh_read` before `ssh_edit`. Use `ssh_write` for complete file replacement. `has_more` is true whenever the page stops before the end of the file, so keep paging until it is false.
 5. Use `ssh_bash` for builds, tests, and other non-interactive commands. `action: "run"` waits for completion up to `timeout_ms` (default 50 s). The 55 s request budget includes connection setup and may shorten a run or wait; a finished run returns the tail of its log. If the result's `read_offset` is below `next_offset`, the tail skipped bytes; page from `read_offset` before `cleanup`. `action: "start"` detaches.
 6. Use `ssh_root` only when root privileges are required. Tailscale targets use the root Tailscale identity. OpenSSH targets use a direct root account, an existing `sudo -n` ticket, or a password entered once in the local terminal; each authenticated sudo call resets the in-memory cache timeout (default 2 hours). A rotated password prompts once more automatically.
-7. Every command returns a persistent job. Use `ssh_job` with the same `target` and `principal`:
+7. Every command returns a persistent job. Follow `next_call` for the next read or wait. Use `ssh_job` with the same `target` and `principal`:
    - `wait` for completion (`until: "exit"`, the default) or for new output (`until: "output"`);
    - `output` with `next_offset` for pagination;
    - `kill` to terminate;
-   - `cleanup` only after a finished job has been fully read, passing `read_offset` when a run tail skipped bytes.
+   - `cleanup` only when you intend to delete a fully read, finished job; pass `cleanup_offset` as `offset`.
 8. Check both `status` and `exit_code`. `has_more: false` only describes the current output page.
 9. Root is enabled unless a target sets `allow_root: false`. With `allow_root: false`, `ssh_root` returns `ROOT_DISABLED`, a target that logs in as `root@...` is refused for every tool, and `ssh_targets status` reports it as `endpoint_error`.
 10. If a job reports `output_detached`, a descendant left the job session but still holds the output pipe. The job is finished and cleanable; later output was not captured. A `lost` job (worker gone, no exit status) is also cleanable once fully read, and a record abandoned before its worker started is removed by `cleanup` after a minute.

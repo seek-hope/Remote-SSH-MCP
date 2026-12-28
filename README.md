@@ -140,6 +140,8 @@ MCP 客户端配置：
 {"action":"status","target":"gpu"}
 ```
 
+同一次 `status` 查询内，SSH 别名与端口配置相同的 OpenSSH 目标共享身份解析和连接复用检查，各自执行 `allow_root` 校验。下次查询重新检查。
+
 `list` 仅读取本地配置；`discover` 列出 tailnet 节点，不会自动添加目标；`status` 报告 `control_master_active`（本机是否已有可复用的 ControlMaster；空闲主机的 `false` 是正常状态），并对 OpenSSH 目标执行与其它工具相同的 `ssh -G` 解析与 root 登录门禁，返回 `resolved`（解析后的 host/user/port/root_mode）或 `endpoint_error`。这样被拒绝的目标不会在 status 里显示为健康；Tailscale 目标还报告 tailnet 状态，OpenSSH 目标不需要 Tailscale。
 
 ## 工具
@@ -231,6 +233,8 @@ OpenSSH 先通过 `ssh -G` 解析账户：直接 root 账户无需 sudo；其他
 ```json
 {"target":"gpu","principal":"user","action":"output","job_id":"<uuid>","offset":32768,"limit":16384}
 ```
+
+有待续读的输出或任务仍在运行时，结构化结果提供 `next_call`。将 `next_call.arguments` 直接传给 `ssh_job` 即可继续读取或等待；即使尾页显示 `has_more: false`，仍可能需要回到未读区间。运行中日志末尾的残缺 UTF-8 字符会保留到下次读取；任务结束或 worker 已丢失时，末尾残缺字节按替换字符显示，偏移量按原始字节数推进。任务结束且日志已连续读完时，结果改为提供 `cleanup_offset`（可能为 0）。需要删除任务记录时，将该值作为 `cleanup` 的 `offset`。
 
 `wait` 默认等到任务结束（`until: "exit"`）；`until: "output"` 在出现新输出时立即返回，适合连续跟踪日志。它在等待期间不持有全局任务预算锁，其他任务仍可启动、读取或清理。`has_more: false` 只表示当前没有更多输出；必须同时检查 `status` 和 `exit_code`。
 

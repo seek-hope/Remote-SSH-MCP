@@ -15,6 +15,18 @@ const jobOutput = {
   status: { type: 'string' }, exit_code: { anyOf: [{ type: 'integer' }, { type: 'null' }] },
   output: { type: 'string' }, next_offset: { type: 'integer' }, has_more: { type: 'boolean' },
   log_bytes: { type: 'integer' }, read_offset: { type: 'integer' },
+  cleanup_offset: { type: 'integer', description: 'Final offset for optional cleanup of a fully read, finished job.' },
+  next_call: {
+    type: 'object', required: ['tool', 'arguments'], properties: {
+      tool: { enum: ['ssh_job'] },
+      arguments: {
+        type: 'object', required: ['action', 'target', 'principal', 'job_id', 'offset'], properties: {
+          action: { enum: ['output', 'wait'] }, target: { type: 'string' }, principal: { enum: ['user', 'root'] },
+          job_id: { type: 'string' }, offset: { type: 'integer' },
+        },
+      },
+    },
+  },
   reclaimed_jobs: { type: 'integer' }, reclaimed_bytes: { type: 'integer' },
   output_limit_exceeded: { type: 'boolean' }, output_limit_bytes: { type: 'integer' }, stop_reason: { type: 'string' },
   cleaned_up: { type: 'boolean' }, warning: { type: 'string' }, worker_missing: { type: 'boolean' }, output_detached: { type: 'boolean' },
@@ -120,19 +132,32 @@ function cleanText(value, label, empty = true) {
   }
 }
 
-function page(result) {
-  return result.next_offset !== undefined && result.next_offset !== null ? result.next_offset : 0
-}
-
-function commandText(result) {
-  const lines = [result.output ?? '']
-  if (result.has_more || ['running', 'started'].includes(result.status)) {
-    lines.push(`[ssh_job action="wait", target="${result.target}", principal="${result.principal}", job_id="${result.job_id}", offset=${page(result)}]`)
+function jobResult(target, principal, result, action) {
+  const value = { ...result, target: target.name, principal, root_mode: target.root_mode }
+  const { job_id, status, read_offset, next_offset, log_bytes, has_more } = result
+  const live = status === 'running' || status === 'started'
+  const terminal = ['completed', 'killed', 'lost'].includes(status)
+  if (!result.cleaned_up && Number.isSafeInteger(read_offset)) {
+    // A kill snapshot is only a preview and does not advance the read cursor.
+    const offset = action === 'kill' ? read_offset : Math.min(read_offset, next_offset)
+    const unread = offset < log_bytes || (action !== 'kill' && has_more)
+    if (live || (terminal && unread)) {
+      // An empty page at a live EOF may contain only a partial UTF-8 character.
+      const wait = live && (!unread || (!result.output && offset === next_offset))
+      value.next_call = { tool: 'ssh_job', arguments: { target: target.name, principal, job_id, action: wait ? 'wait' : 'output', offset } }
+    } else if (terminal && read_offset === log_bytes) {
+      value.cleanup_offset = read_offset
+    }
   }
-  lines.push(`[job_id: ${result.job_id}; target: ${result.target}; principal: ${result.principal}]`)
-  lines.push(`[status: ${result.status}; exit_code: ${result.exit_code ?? 'unknown'}; next_offset: ${page(result)}; has_more: ${result.has_more === true}]`)
+  if (action === 'kill' || action === 'cleanup') return structured(value, JSON.stringify(value, null, 2))
+  const lines = [result.output ?? '']
+  lines.push(`[job_id: ${job_id}; target: ${target.name}; principal: ${principal}]`)
+  lines.push(`[status: ${status}; exit_code: ${result.exit_code ?? 'unknown'}; next_offset: ${next_offset}; read_offset: ${read_offset}; has_more: ${has_more === true}]`)
   if (result.stop_reason) lines.push(`[stop_reason: ${result.stop_reason}]`)
-  return lines.join('\n')
+  if (result.warning) lines.push(`[warning: ${result.warning}]`)
+  if (value.next_call) lines.push(`[ssh_job ${JSON.stringify(value.next_call.arguments)}]`)
+  if (value.cleanup_offset !== undefined) lines.push(`[optional cleanup: offset=${value.cleanup_offset}]`)
+  return structured(value, lines.join('\n'))
 }
 
 /**
@@ -348,8 +373,7 @@ export function makeSshCommandTool(target, principal = 'user') {
         }
         throw classified
       }
-      const value = { target: target.name, principal, root_mode: target.root_mode, ...result }
-      return structured(value, commandText(value))
+      return jobResult(target, principal, result, a.action)
     },
   })
 }
@@ -374,7 +398,7 @@ export function makeSshJobTool(target) {
   }
   return defTextTool({
     name: 'ssh_job',
-    description: 'Use to manage a job returned by ssh_bash or ssh_root. output reads a page; wait blocks until completion, or until new output with until="output"; kill terminates the job process group and anything still holding its output; cleanup deletes a fully read finished job. When a run returned read_offset below next_offset, page from read_offset (not next_offset) before cleanup. Pass the same target and principal as the command. has_more=false does not prove completion.',
+    description: 'Use to manage a job returned by ssh_bash or ssh_root. output reads a page; wait blocks until completion, or until new output with until="output"; kill terminates the job process group and anything still holding its output; cleanup deletes a fully read finished job. Follow next_call for paging or waiting. Use cleanup_offset for optional cleanup after reading all output. Pass the same target and principal as the command. has_more=false does not prove completion.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -417,8 +441,7 @@ export function makeSshJobTool(target) {
         }
         throw await remoteFailure(error, target, signal)
       }
-      const value = { target: target.name, principal, root_mode: target.root_mode, ...result }
-      return structured(value, a.action === 'kill' || a.action === 'cleanup' ? JSON.stringify(value, null, 2) : commandText(value))
+      return jobResult(target, principal, result, a.action)
     },
   })
 }

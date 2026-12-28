@@ -66,7 +66,7 @@ test('publishes nine agent-first tools with explicit targets and structured outp
   }
   assert.equal(tools.find(tool => tool.name === 'ssh_bash').inputSchema.required.includes('command'), true)
   const jobOutput = tools.find(tool => tool.name === 'ssh_job').outputSchema.properties
-  for (const field of ['output_limit_bytes', 'log_bytes', 'read_offset']) assert.ok(jobOutput[field], `missing ${field} in ssh_job output schema`)
+  for (const field of ['output_limit_bytes', 'log_bytes', 'read_offset', 'next_call', 'cleanup_offset']) assert.ok(jobOutput[field], `missing ${field} in ssh_job output schema`)
 }))
 
 test('target listing, validation, and recovery are structured', () => fixture(async ({ value, call, file }) => {
@@ -141,6 +141,25 @@ test('a cancelled MCP request leaves a launched job recoverable by its original 
   assert.equal(recovered.status, 'completed')
 }))
 
+test('follow-up calls fill tail gaps, preserve root identity and stop after cleanup', () => fixture(async ({ call, value }) => {
+  const response = await call('ssh_root', { target: 'dev', command: 'printf abcdefghijkl', limit: 4 })
+  const run = response.structuredContent
+  assert.equal(run.output, 'ijkl')
+  assert.equal(run.has_more, false)
+  assert.equal(run.cleanup_offset, undefined)
+  const identity = { target: 'dev', principal: 'root', job_id: run.job_id }
+  assert.deepEqual(run.next_call, { tool: 'ssh_job', arguments: { ...identity, action: 'output', offset: 4 } })
+  assert.ok(response.content[0].text.includes(JSON.stringify(run.next_call.arguments)))
+  const page = await value(run.next_call.tool, run.next_call.arguments)
+  assert.equal(page.output, 'efghijkl')
+  assert.equal(page.next_call, undefined)
+  assert.equal(page.cleanup_offset, 12)
+  const cleaned = await value('ssh_job', { ...identity, action: 'cleanup', offset: page.cleanup_offset })
+  assert.equal(cleaned.cleaned_up, true)
+  assert.equal(cleaned.next_call, undefined)
+  assert.equal(cleaned.cleanup_offset, undefined)
+}))
+
 test('a large run reports the contiguous read offset and keeps cleanup reachable', () => fixture(async ({ value, call }) => {
   const run = await value('ssh_bash', { target: 'dev', command: 'seq 1 40000', limit: 65536, timeout_ms: 60000 })
   assert.equal(run.status, 'completed')
@@ -155,6 +174,10 @@ test('a large run reports the contiguous read offset and keeps cleanup reachable
   do {
     page = await value('ssh_job', { target: 'dev', action: 'output', job_id: run.job_id, offset, limit: 65536 })
     offset = page.next_offset
+    if (page.has_more) {
+      assert.equal(page.next_call.arguments.action, 'output')
+      assert.equal(page.next_call.arguments.offset, offset)
+    }
   } while (page.has_more)
   const cleaned = await value('ssh_job', { target: 'dev', action: 'cleanup', job_id: run.job_id, offset })
   assert.equal(cleaned.cleaned_up, true)
@@ -223,7 +246,9 @@ test('commands return jobs and wait observes completion without blocking other j
   const job = await value('ssh_bash', { target: 'dev', command: 'sleep 0.4; printf finished', timeout_ms: 50 })
   assert.equal(job.principal, 'user')
   assert.equal(job.status, 'running')
-  const waiting = value('ssh_job', { target: 'dev', action: 'wait', job_id: job.job_id, offset: job.next_offset, timeout_ms: 2000 })
+  assert.deepEqual(job.next_call, { tool: 'ssh_job', arguments: { target: 'dev', principal: 'user', action: 'wait', job_id: job.job_id, offset: 0 } })
+  assert.equal(job.cleanup_offset, undefined)
+  const waiting = value(job.next_call.tool, { ...job.next_call.arguments, timeout_ms: 2000 })
   await new Promise(resolve => setTimeout(resolve, 30))
   const other = await value('ssh_bash', { target: 'dev', command: 'printf other' })
   assert.equal(other.output, 'other')
@@ -289,7 +314,9 @@ test('job cleanup requires a final offset and preserves running jobs', () => fix
   const running = await value('ssh_bash', { target: 'dev', action: 'start', command: 'sleep 5' })
   const refused = await call('ssh_job', { target: 'dev', action: 'cleanup', job_id: running.job_id, offset: 0 })
   assert.equal(refused.isError, true)
-  await value('ssh_job', { target: 'dev', action: 'kill', job_id: running.job_id })
+  const stop = await value('ssh_job', { target: 'dev', action: 'kill', job_id: running.job_id })
+  assert.equal(stop.cleanup_offset, 0)
+  assert.equal(stop.next_call, undefined)
   const killed = await value('ssh_job', { target: 'dev', action: 'output', job_id: running.job_id, offset: 0 })
   assert.equal(killed.status, 'killed')
   const cleaned = await value('ssh_job', { target: 'dev', action: 'cleanup', job_id: running.job_id, offset: killed.next_offset })
